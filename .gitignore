@@ -1,0 +1,7 @@
+build/
+.venv/
+third_party/
+Qwen4-35B-A3B-int4-ov
+fast_ngram.so
+*.o
+*.a

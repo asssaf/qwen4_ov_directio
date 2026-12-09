@@ -114,7 +114,43 @@ llm-benchy --base-url http://localhost:8000/v1 --model OpenVINO/Qwen4-35B-A3B-in
 
 ---
 
-## Files
+## Files & Implementations
 
-* `qwen4_ov_directio.py` — Production OpenAI-compatible FastAPI server with multi-threaded `O_DIRECT` NVMe n-gram streaming, bounded hot-row cache, and tool-calling support.
-* `requirements.txt` — Python dependencies.
+* `CMakeLists.txt`, `include/`, `src/` — Zero-Python C++17 OpenVINO runner (`qwen4-ov-cpp`) with `O_DIRECT` + F16C/AVX2 n-gram streaming, ~272 MB direct-mapped hot-row cache, OpenVINO Tokenizers, Qwen4 XML `<function=...>` tool-call parsing, and two-tier hybrid KV/GatedDeltaNet prefix caching (`ENABLE_PREFIX_CACHE=1`, `MAX_PREFIX_CACHE_MB=1024`).
+* `qwen4_ov_directio.py` — Reference Python OpenAI-compatible FastAPI server with multi-threaded `O_DIRECT` NVMe n-gram streaming, bounded hot-row cache, and tool-calling support.
+* `requirements.txt` — Python dependencies for the reference Python runner.
+
+---
+
+## Native C++17 Runner (`qwen4-ov-cpp`)
+
+### Build
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+```
+*(If OpenVINO runtime libraries are not in `.venv` or standard system paths, pass `-DOPENVINO_LIB_DIR=/path/to/openvino/libs`.)*
+
+### Run & Verify
+```bash
+# 1. Self-test ChatML formatter & XML tool-call parser (no model required)
+./build/qwen4-ov-cpp --test-chat-template
+
+# 2. Verify O_DIRECT + F16C/AVX2 n-gram dequantization accuracy
+./build/qwen4-ov-cpp --verify-ngram 12345
+
+# 3. Single-prompt CLI test
+./build/qwen4-ov-cpp --prompt "Write a C++ quicksort"
+
+# 4. Start OpenAI-compatible HTTP/SSE server (with hybrid prefix cache enabled)
+./build/qwen4-ov-cpp
+```
+
+### Additional C++ Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ENABLE_PREFIX_CACHE` | `1` | `1` enables two-tier hybrid KV/GatedDeltaNet/`ngram_history` prefix caching (`f16` KV); `0` disables it (`u8` KV) |
+| `MAX_PREFIX_CACHE_MB` | `1024` | Hard LRU RAM cap (MiB) for prefix state snapshots |
+| `LLM_DEVICE` | `GPU` | Target OpenVINO device for `openvino_language_model.xml` |
+| `OV_TOKENIZERS_PATH` | *(auto)* | Explicit path to `libopenvino_tokenizers.so` |
