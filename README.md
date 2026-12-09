@@ -26,12 +26,13 @@ Qwen4-35B-A3B combines a 35B Mixture-of-Experts (3B active) backbone with a mass
    * Maintains a `2,097,152`-slot (`2^21`, ~274 MiB) direct-mapped `int8` hot-row cache guarded by 1-byte per-slot atomic spinlocks.
    * Dequantizes `int8` rows × `float16` scales using hardware **F16C + AVX2** intrinsics (`_mm256_cvtph_ps`, `_mm256_cvtepi8_epi32`, `_mm256_mul_ps`, `_mm256_cvtps_ph`) directly into persistent `ov::Tensor` buffers.
 3. **Two-Tier Hybrid KV / Recurrent Prefix Cache (`HybridPrefixCache`):**
-   * Captures and restores OpenVINO `VariableState` tensors (both 10 full-attention GQA KV caches and 30 GatedDeltaNet recurrent states) alongside rolling `ngram_history` inside a strict `MAX_PREFIX_CACHE_MB=1024` LRU RAM budget.
+   * Captures and restores OpenVINO `VariableState` tensors (both 10 full-attention GQA KV caches and 30 GatedDeltaNet recurrent states), rolling `ngram_history`, and synchronized MTP draft states (`last_hc_hidden` + MTP KV states) inside a strict `MAX_PREFIX_CACHE_MB=1024` LRU RAM budget.
    * Tier 1 caches the static system prompt + `<tools>` prefix across sessions; Tier 2 caches the latest multi-turn conversation checkpoint so follow-up turns prefill only the new delta tokens.
-4. **Intel Arc iGPU Execution & Native Tokenization (`Qwen4Engine`):**
+4. **Intel Arc iGPU Execution, MTP Speculative Decoding & Native Tokenization (`Qwen4Engine`):**
    * Loads `libopenvino_tokenizers.so` to run `openvino_tokenizer.xml` and `openvino_detokenizer.xml` on `"CPU"`.
-   * Compiles `openvino_language_model.xml` on `"GPU"` with `PERFORMANCE_HINT=LATENCY`, persistent shader caching (`ov_gpu_cache`), and `KV_CACHE_PRECISION=f16` (when prefix caching is enabled) or `u8` (when `ENABLE_PREFIX_CACHE=0`).
-   * Uses persistent `seq_len=1` `ov::Tensor` bindings during decode for zero-allocation token generation.
+   * Compiles `openvino_language_model.xml` on `"GPU"` with `PERFORMANCE_HINT=LATENCY`, persistent shader caching (`ov_gpu_cache`), and `KV_CACHE_PRECISION=f16` (when prefix caching or MTP is enabled) or `u8` (when both are disabled).
+   * When `openvino_mtp_model.xml` is present and `ENABLE_MTP=1`, taps `hc_hidden_states` in memory on the language model and fuses last-token slicing + cloned `lm_head` weights onto the MTP draft model (zero disk rewrite, single GPU dispatch per draft step).
+   * Uses persistent `seq_len=1` decode and `seq_len=2` speculative verify `ov::Tensor` bindings, selective GatedDeltaNet-only state snapshots + lazy KV slicing on rejection, and exact greedy/stochastic speculative verification.
 5. **OpenAI-Compatible Streaming & Tool-Calling API (`main.cpp` + `chat_template`):**
    * Exposes `/health`, `/v1/models`, and `/v1/chat/completions` (SSE streaming & non-streaming) via `cpp-httplib` and `nlohmann/json`, with Qwen4 XML `<function=NAME><parameter=KEY>VALUE</parameter></function>` tool-call parsing for **Cline**, **Roo Code**, **Continue**, and **OpenCode**.
 
@@ -62,6 +63,9 @@ huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3
 # Self-test ChatML formatter & XML tool-call parser (no model required)
 ./build/qwen4-ov-cpp --test-chat-template
 
+# Self-test MTP in-memory graph surgery, selective rollback & prefix cache sync (no model required)
+./build/qwen4-ov-cpp --test-mtp
+
 # Verify O_DIRECT + F16C/AVX2 n-gram dequantization accuracy
 ./build/qwen4-ov-cpp --verify-ngram 12345
 
@@ -84,8 +88,10 @@ huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3
 | `MODEL_ID` | `OpenVINO/Qwen4-35B-A3B-int4-ov` | Model identifier advertised on `/v1/models` |
 | `HOST` | `0.0.0.0` | Bind address for HTTP server |
 | `PORT` | `8000` | HTTP server port |
-| `ENABLE_PREFIX_CACHE` | `1` | `1` enables two-tier hybrid KV/GatedDeltaNet/`ngram_history` prefix caching (`f16` KV); `0` disables it (`u8` KV) |
+| `ENABLE_PREFIX_CACHE` | `1` | `1` enables two-tier hybrid KV/GatedDeltaNet/`ngram_history`/MTP prefix caching (`f16` KV); `0` disables it (`u8` KV unless MTP is enabled) |
 | `MAX_PREFIX_CACHE_MB` | `1024` | Hard LRU RAM cap (MiB) for prefix state snapshots |
+| `ENABLE_MTP` | `1` | `1` enables Multi-Token Prediction speculative decoding when `openvino_mtp_model.xml` is present (`f16` KV); `0` disables MTP |
+| `MTP_DEVICE` | *(same as `LLM_DEVICE`)* | Target OpenVINO device for `openvino_mtp_model.xml` |
 | `LLM_DEVICE` | `GPU` | Target OpenVINO device for `openvino_language_model.xml` |
 | `OV_TOKENIZERS_PATH` | *(auto)* | Explicit path to `libopenvino_tokenizers.so` |
 

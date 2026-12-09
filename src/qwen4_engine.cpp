@@ -116,6 +116,190 @@ bool ends_with_utf8_replacement(const std::string& s) {
            static_cast<unsigned char>(s[s.size() - 1]) == 0xBD;
 }
 
+void fill_pos_ids_tensor(ov::Tensor& pos_tensor,
+                         size_t pos_ids_rank,
+                         size_t pos_ids_dim0,
+                         size_t start_pos,
+                         size_t seq_len) {
+    int64_t* pos_ptr = pos_tensor.data<int64_t>();
+    const size_t planes = (pos_ids_rank == 3) ? pos_ids_dim0 : 1;
+    for (size_t p = 0; p < planes; ++p) {
+        int64_t* row = pos_ptr + p * seq_len;
+        for (size_t s = 0; s < seq_len; ++s) {
+            row[s] = static_cast<int64_t>(start_pos + s);
+        }
+    }
+}
+
+ov::Tensor extract_hc_slice(const ov::Tensor& hc, size_t start_pos, size_t count) {
+    const ov::Shape& sh = hc.get_shape();
+    if (sh.size() != 3 || start_pos + count > sh[1]) {
+        throw std::runtime_error("extract_hc_slice: invalid hidden_states tensor shape or range");
+    }
+    const ov::element::Type etype = hc.get_element_type();
+    const size_t dim = sh[2];
+    ov::Tensor out(etype, {1, count, dim});
+    if (count == 0 || dim == 0) {
+        return out;
+    }
+    if (start_pos == 0 && count == sh[1]) {
+        hc.copy_to(out);
+        return out;
+    }
+    ov::Tensor full_host(etype, sh);
+    hc.copy_to(full_host);
+    const size_t elem_bytes = etype.size();
+    const size_t offset_bytes = start_pos * dim * elem_bytes;
+    const size_t copy_bytes = count * dim * elem_bytes;
+    std::memcpy(out.data(), static_cast<const uint8_t*>(full_host.data()) + offset_bytes, copy_bytes);
+    return out;
+}
+
+ov::Tensor concat_hc_tensors(const ov::Tensor& a, const ov::Tensor& b) {
+    const ov::Shape& sa = a.get_shape();
+    const ov::Shape& sb = b.get_shape();
+    if (sa.size() != 3 || sb.size() != 3 || sa[0] != 1 || sb[0] != 1 || sa[2] != sb[2] ||
+        a.get_element_type() != b.get_element_type()) {
+        throw std::runtime_error("concat_hc_tensors: incompatible hidden_states tensors");
+    }
+    const ov::element::Type etype = a.get_element_type();
+    const size_t dim = sa[2];
+    const size_t len_a = sa[1];
+    const size_t len_b = sb[1];
+    ov::Tensor out(etype, {1, len_a + len_b, dim});
+    const size_t bytes_a = a.get_byte_size();
+    const size_t bytes_b = b.get_byte_size();
+    auto* dst = static_cast<uint8_t*>(out.data());
+    if (bytes_a > 0) {
+        ov::Tensor view_a(etype, sa, dst);
+        a.copy_to(view_a);
+    }
+    if (bytes_b > 0) {
+        ov::Tensor view_b(etype, sb, dst + bytes_a);
+        b.copy_to(view_b);
+    }
+    return out;
+}
+
+std::mt19937_64& thread_rng() {
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    return rng;
+}
+
+void compute_probs_from_logits(const ov::Tensor& logits_tensor,
+                               size_t seq_idx,
+                               float temperature,
+                               float top_p,
+                               std::vector<float>& probs) {
+    const ov::Shape& shape = logits_tensor.get_shape();
+    const size_t vocab_size = shape[2];
+    const size_t offset = seq_idx * vocab_size;
+    const bool is_f16 = (logits_tensor.get_element_type() == ov::element::f16);
+
+    probs.resize(vocab_size);
+    float max_val = -std::numeric_limits<float>::infinity();
+    const float inv_temp = 1.0f / temperature;
+
+    if (is_f16) {
+        const uint16_t* ptr = reinterpret_cast<const uint16_t*>(logits_tensor.data()) + offset;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const float v = NgramDirectReader::f16_to_f32(ptr[i]) * inv_temp;
+            probs[i] = v;
+            if (v > max_val) {
+                max_val = v;
+            }
+        }
+    } else {
+        const float* ptr = logits_tensor.data<const float>() + offset;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const float v = ptr[i] * inv_temp;
+            probs[i] = v;
+            if (v > max_val) {
+                max_val = v;
+            }
+        }
+    }
+
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < vocab_size; ++i) {
+        const float e = std::exp(probs[i] - max_val);
+        probs[i] = e;
+        sum_exp += static_cast<double>(e);
+    }
+    const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
+    for (size_t i = 0; i < vocab_size; ++i) {
+        probs[i] *= inv_sum;
+    }
+
+    if (top_p > 0.0f && top_p < 1.0f) {
+        std::vector<uint32_t> idx(vocab_size);
+        std::iota(idx.begin(), idx.end(), 0U);
+        std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
+            return probs[a] > probs[b];
+        });
+
+        double cum = 0.0;
+        size_t keep = 0;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            cum += static_cast<double>(probs[idx[i]]);
+            ++keep;
+            if (cum >= static_cast<double>(top_p)) {
+                break;
+            }
+        }
+        const float inv_cum = (cum > 0.0) ? static_cast<float>(1.0 / cum) : 0.0f;
+        for (size_t i = 0; i < keep; ++i) {
+            probs[idx[i]] *= inv_cum;
+        }
+        for (size_t i = keep; i < vocab_size; ++i) {
+            probs[idx[i]] = 0.0f;
+        }
+    }
+}
+
+int64_t sample_from_probs(const std::vector<float>& probs) {
+    double total = 0.0;
+    for (float p : probs) {
+        total += static_cast<double>(p);
+    }
+    if (total <= 0.0) {
+        return static_cast<int64_t>(argmax_f32(probs.data(), probs.size()));
+    }
+    std::uniform_real_distribution<double> dist(0.0, total);
+    const double target = dist(thread_rng());
+    double acc = 0.0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+        acc += static_cast<double>(probs[i]);
+        if (acc >= target) {
+            return static_cast<int64_t>(i);
+        }
+    }
+    return static_cast<int64_t>(probs.size() - 1);
+}
+
+void fetch_ngram_rows(NgramDirectReader& reader,
+                      const ov::Tensor& row_indices,
+                      bool hash_out_is_i32,
+                      bool gathered_is_f16,
+                      ov::Tensor& gathered) {
+    const size_t total_rows = row_indices.get_size();
+    if (gathered_is_f16) {
+        uint16_t* dst = reinterpret_cast<uint16_t*>(gathered.data());
+        if (hash_out_is_i32) {
+            reader.fetch_rows_f16(row_indices.data<const int32_t>(), total_rows, dst);
+        } else {
+            reader.fetch_rows_f16(row_indices.data<const int64_t>(), total_rows, dst);
+        }
+    } else {
+        float* dst = gathered.data<float>();
+        if (hash_out_is_i32) {
+            reader.fetch_rows_f32(row_indices.data<const int32_t>(), total_rows, dst);
+        } else {
+            reader.fetch_rows_f32(row_indices.data<const int64_t>(), total_rows, dst);
+        }
+    }
+}
+
 }  // namespace
 
 Qwen4Engine::Qwen4Engine(EngineConfig config)
@@ -197,7 +381,7 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
     post_req_ = post_compiled.create_infer_request();
     post_dec_req_ = post_compiled.create_infer_request();
 
-    // 4. Read and compile the 35B MoE language model on GPU (or configured LLM_DEVICE)
+    // 4. Read and prepare language model (+ optional MTP draft model in memory)
     auto llm_model = core_.read_model(model_dir / "openvino_language_model.xml");
     llm_has_input_ids_ = has_input_name(llm_model->inputs(), "input_ids");
     llm_has_ngram_embeds_ = has_input_name(llm_model->inputs(), "ngram_embeddings");
@@ -220,13 +404,52 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
         }
     }
 
+    std::shared_ptr<ov::Model> mtp_model;
+    MtpGraphInfo mtp_info;
+    const std::filesystem::path mtp_xml = model_dir / "openvino_mtp_model.xml";
+    if (config_.enable_mtp) {
+        if (std::filesystem::exists(mtp_xml)) {
+            use_mtp_ = true;
+            mtp_model = core_.read_model(mtp_xml);
+            mtp_info = prepare_mtp_models_in_memory(llm_model, mtp_model);
+            llm_hc_hidden_name_ = mtp_info.llm_hc_output_name;
+
+            mtp_has_input_ids_ = has_input_name(mtp_model->inputs(), "input_ids");
+            mtp_has_mask_ = has_input_name(mtp_model->inputs(), "attention_mask");
+            mtp_has_pos_ids_ = has_input_name(mtp_model->inputs(), "position_ids");
+            mtp_has_beam_idx_ = has_input_name(mtp_model->inputs(), "beam_idx");
+            mtp_in_hidden_name_ = pick_port_name(mtp_model->inputs(), {"hidden_states"}, 0);
+            mtp_in_embeds_name_ = pick_port_name(mtp_model->inputs(), {"inputs_embeds"}, 1);
+            if (mtp_has_mask_) {
+                mtp_in_mask_name_ = pick_port_name(mtp_model->inputs(), {"attention_mask"}, 2);
+            }
+            if (mtp_has_pos_ids_) {
+                mtp_in_pos_name_ = pick_port_name(mtp_model->inputs(), {"position_ids"}, 3);
+                const auto& mpos_ps = mtp_model->input(mtp_in_pos_name_).get_partial_shape();
+                if (mpos_ps.rank().is_static()) {
+                    mtp_pos_ids_rank_ = static_cast<size_t>(mpos_ps.rank().get_length());
+                    if (mtp_pos_ids_rank_ == 3 && mpos_ps[0].is_static()) {
+                        mtp_pos_ids_dim0_ = static_cast<size_t>(mpos_ps[0].get_length());
+                    }
+                }
+            }
+            if (mtp_has_beam_idx_) {
+                mtp_in_beam_name_ = pick_port_name(mtp_model->inputs(), {"beam_idx"}, 4);
+            }
+            mtp_out_logits_name_ = pick_port_name(mtp_model->outputs(), {"logits"}, 0);
+        } else {
+            std::cout << "[Init] ENABLE_MTP=1 but " << mtp_xml
+                      << " not found; falling back to standard decode." << std::endl;
+        }
+    }
+
     const ov::element::Type kv_prec =
-        config_.enable_prefix_cache ? ov::element::f16 : ov::element::u8;
+        (config_.enable_prefix_cache || use_mtp_) ? ov::element::f16 : ov::element::u8;
     const std::filesystem::path gpu_cache_dir = model_dir / "ov_gpu_cache";
     std::cout << "[Init] Compiling language model on " << config_.llm_device
               << " (KV_CACHE_PRECISION=" << kv_prec.to_string()
-              << ", prefix_cache=" << (config_.enable_prefix_cache ? "ON" : "OFF") << ")..."
-              << std::endl;
+              << ", prefix_cache=" << (config_.enable_prefix_cache ? "ON" : "OFF")
+              << ", mtp=" << (use_mtp_ ? "ON" : "OFF") << ")..." << std::endl;
 
     ov::AnyMap compile_props = {
         ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
@@ -239,7 +462,44 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
     auto llm_compiled = core_.compile_model(llm_model, config_.llm_device, compile_props);
     llm_req_ = llm_compiled.create_infer_request();
 
-    // 5. Allocate persistent zero-copy decode tensors & bind CPU decode inputs once
+    if (use_mtp_) {
+        const std::string mtp_dev =
+            config_.mtp_device.empty() ? config_.llm_device : config_.mtp_device;
+        ov::AnyMap mtp_props = {
+            ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
+            ov::hint::kv_cache_precision(ov::element::f16),
+        };
+        if (mtp_dev.rfind("GPU", 0) == 0) {
+            mtp_props.emplace(ov::cache_dir(gpu_cache_dir.string()));
+        }
+        std::cout << "[Init] Compiling MTP draft model on " << mtp_dev << "..." << std::endl;
+        auto mtp_compiled = core_.compile_model(mtp_model, mtp_dev, mtp_props);
+        mtp_req_ = mtp_compiled.create_infer_request();
+
+        llm_state_meta_ = classify_model_variables(llm_model, llm_req_);
+        mtp_state_meta_ = classify_model_variables(mtp_model, mtp_req_);
+        gdn_snap_bufs_.resize(llm_state_meta_.size());
+        kv_tmp_full_bufs_.resize(llm_state_meta_.size());
+        kv_tmp_sliced_bufs_.resize(llm_state_meta_.size());
+
+        size_t kv_cnt = 0;
+        size_t gdn_cnt = 0;
+        for (const auto& m : llm_state_meta_) {
+            if (m.is_kv_cache) {
+                ++kv_cnt;
+            } else {
+                ++gdn_cnt;
+            }
+        }
+        std::cout << "[Init] MTP ready (device=" << mtp_dev
+                  << ", kv_states=" << kv_cnt
+                  << ", gdn_states=" << gdn_cnt
+                  << ", hc_dim=" << mtp_info.hc_hidden_dim
+                  << ", fused_lm_head=" << (mtp_info.fused_lm_head ? "yes" : "no") << ")."
+                  << std::endl;
+    }
+
+    // 5. Allocate persistent zero-copy decode & verify tensors & bind CPU inputs once
     dec_token_id_ = ov::Tensor(ov::element::i64, {1, 1});
     dec_ngram_hist_ = ov::Tensor(ov::element::i64, {1, ngram_hist_len_});
     dec_gathered_ = ov::Tensor(
@@ -260,9 +520,39 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
     post_dec_req_.set_tensor(post_in_hist_name_, dec_ngram_hist_);
     post_dec_req_.set_tensor(post_in_gathered_name_, dec_gathered_);
 
+    if (use_mtp_) {
+        text_embed_ver_req_ = text_embed_compiled.create_infer_request();
+        hash_ver_req_ = hasher_compiled.create_infer_request();
+        post_ver_req_ = post_compiled.create_infer_request();
+
+        ver_token_ids_ = ov::Tensor(ov::element::i64, {1, 2});
+        ver_ngram_hist_ = ov::Tensor(ov::element::i64, {1, ngram_hist_len_});
+        ver_gathered_ = ov::Tensor(
+            gathered_is_f16_ ? ov::element::f16 : ov::element::f32,
+            {1, 2, ngram_num_tables_, static_cast<size_t>(ngram_meta_.cols)});
+        ver_pos_ids_ = ov::Tensor(
+            ov::element::i64,
+            (pos_ids_rank_ == 3) ? ov::Shape{pos_ids_dim0_, 1, 2} : ov::Shape{1, 2});
+
+        mtp_pos_ids_1_ = ov::Tensor(
+            ov::element::i64,
+            (mtp_pos_ids_rank_ == 3) ? ov::Shape{mtp_pos_ids_dim0_, 1, 1} : ov::Shape{1, 1});
+        mtp_pos_ids_2_ = ov::Tensor(
+            ov::element::i64,
+            (mtp_pos_ids_rank_ == 3) ? ov::Shape{mtp_pos_ids_dim0_, 1, 2} : ov::Shape{1, 2});
+
+        text_embed_ver_req_.set_tensor(text_embed_in_name_, ver_token_ids_);
+        hash_ver_req_.set_tensor(hash_in_ids_name_, ver_token_ids_);
+        hash_ver_req_.set_tensor(hash_in_hist_name_, ver_ngram_hist_);
+        post_ver_req_.set_tensor(post_in_ids_name_, ver_token_ids_);
+        post_ver_req_.set_tensor(post_in_hist_name_, ver_ngram_hist_);
+        post_ver_req_.set_tensor(post_in_gathered_name_, ver_gathered_);
+    }
+
     std::cout << "[Init] Engine ready (ngram_hist_len=" << ngram_hist_len_
               << ", gathered=" << (gathered_is_f16_ ? "f16" : "f32")
-              << ", pos_ids_rank=" << pos_ids_rank_ << ")." << std::endl;
+              << ", pos_ids_rank=" << pos_ids_rank_
+              << ", mtp=" << (use_mtp_ ? "ON" : "OFF") << ")." << std::endl;
 }
 
 std::filesystem::path Qwen4Engine::resolve_tokenizers_extension() const {
@@ -400,27 +690,10 @@ Qwen4Engine::EmbedOutputs Qwen4Engine::run_embed_prefill(const int64_t* token_id
     hash_req_.set_tensor(hash_in_hist_name_, hist_tensor);
     hash_req_.infer();
     ov::Tensor row_indices = hash_req_.get_output_tensor(0);
-
-    const size_t total_rows = row_indices.get_size();
     ov::Tensor gathered(
         gathered_is_f16_ ? ov::element::f16 : ov::element::f32,
         {1, seq_len, ngram_num_tables_, static_cast<size_t>(ngram_meta_.cols)});
-
-    if (gathered_is_f16_) {
-        uint16_t* dst = reinterpret_cast<uint16_t*>(gathered.data());
-        if (hash_out_is_i32_) {
-            reader_->fetch_rows_f16(row_indices.data<const int32_t>(), total_rows, dst);
-        } else {
-            reader_->fetch_rows_f16(row_indices.data<const int64_t>(), total_rows, dst);
-        }
-    } else {
-        float* dst = gathered.data<float>();
-        if (hash_out_is_i32_) {
-            reader_->fetch_rows_f32(row_indices.data<const int32_t>(), total_rows, dst);
-        } else {
-            reader_->fetch_rows_f32(row_indices.data<const int64_t>(), total_rows, dst);
-        }
-    }
+    fetch_ngram_rows(*reader_, row_indices, hash_out_is_i32_, gathered_is_f16_, gathered);
 
     post_req_.set_tensor(post_in_ids_name_, ids_tensor);
     post_req_.set_tensor(post_in_hist_name_, hist_tensor);
@@ -443,26 +716,8 @@ Qwen4Engine::EmbedOutputs Qwen4Engine::run_embed_decode_step(int64_t token_id,
 
     text_embed_dec_req_.infer();
     hash_dec_req_.infer();
-
-    ov::Tensor row_indices = hash_dec_req_.get_output_tensor(0);
-    const size_t total_rows = row_indices.get_size();
-
-    if (gathered_is_f16_) {
-        uint16_t* dst = reinterpret_cast<uint16_t*>(dec_gathered_.data());
-        if (hash_out_is_i32_) {
-            reader_->fetch_rows_f16(row_indices.data<const int32_t>(), total_rows, dst);
-        } else {
-            reader_->fetch_rows_f16(row_indices.data<const int64_t>(), total_rows, dst);
-        }
-    } else {
-        float* dst = dec_gathered_.data<float>();
-        if (hash_out_is_i32_) {
-            reader_->fetch_rows_f32(row_indices.data<const int32_t>(), total_rows, dst);
-        } else {
-            reader_->fetch_rows_f32(row_indices.data<const int64_t>(), total_rows, dst);
-        }
-    }
-
+    fetch_ngram_rows(
+        *reader_, hash_dec_req_.get_output_tensor(0), hash_out_is_i32_, gathered_is_f16_, dec_gathered_);
     post_dec_req_.infer();
 
     ov::Tensor new_hist = post_dec_req_.get_tensor(post_out_hist_name_);
@@ -473,6 +728,51 @@ Qwen4Engine::EmbedOutputs Qwen4Engine::run_embed_decode_step(int64_t token_id,
         text_embed_dec_req_.get_output_tensor(0),
         post_dec_req_.get_tensor(post_out_embeds_name_),
     };
+}
+
+Qwen4Engine::EmbedOutputs Qwen4Engine::run_embed_verify_pair(int64_t tok0,
+                                                               int64_t tok1,
+                                                               std::vector<int64_t>& ngram_hist) {
+    int64_t* ids_ptr = ver_token_ids_.data<int64_t>();
+    ids_ptr[0] = tok0;
+    ids_ptr[1] = tok1;
+    std::memcpy(ver_ngram_hist_.data<int64_t>(),
+                ngram_hist.data(),
+                ngram_hist_len_ * sizeof(int64_t));
+
+    text_embed_ver_req_.infer();
+    hash_ver_req_.infer();
+    fetch_ngram_rows(
+        *reader_, hash_ver_req_.get_output_tensor(0), hash_out_is_i32_, gathered_is_f16_, ver_gathered_);
+    post_ver_req_.infer();
+
+    ov::Tensor new_hist = post_ver_req_.get_tensor(post_out_hist_name_);
+    const size_t copy_n = std::min(ngram_hist.size(), new_hist.get_size());
+    std::memcpy(ngram_hist.data(), new_hist.data<const int64_t>(), copy_n * sizeof(int64_t));
+
+    return EmbedOutputs{
+        text_embed_ver_req_.get_output_tensor(0),
+        post_ver_req_.get_tensor(post_out_embeds_name_),
+    };
+}
+
+ov::Tensor Qwen4Engine::run_text_embed_ids(const int64_t* ids, size_t seq_len) {
+    if (seq_len == 1) {
+        dec_token_id_.data<int64_t>()[0] = ids[0];
+        text_embed_dec_req_.infer();
+        return text_embed_dec_req_.get_output_tensor(0);
+    }
+    if (seq_len == 2 && use_mtp_) {
+        int64_t* p = ver_token_ids_.data<int64_t>();
+        p[0] = ids[0];
+        p[1] = ids[1];
+        text_embed_ver_req_.infer();
+        return text_embed_ver_req_.get_output_tensor(0);
+    }
+    ov::Tensor ids_t(ov::element::i64, {1, seq_len}, const_cast<int64_t*>(ids));
+    text_embed_req_.set_tensor(text_embed_in_name_, ids_t);
+    text_embed_req_.infer();
+    return text_embed_req_.get_output_tensor(0);
 }
 
 void Qwen4Engine::run_llm_step(const int64_t* token_ids,
@@ -497,6 +797,11 @@ void Qwen4Engine::run_llm_step(const int64_t* token_ids,
         if (seq_len == 1) {
             dec_token_id_.data<int64_t>()[0] = token_ids[0];
             llm_req_.set_tensor("input_ids", dec_token_id_);
+        } else if (seq_len == 2 && use_mtp_) {
+            int64_t* p = ver_token_ids_.data<int64_t>();
+            p[0] = token_ids[0];
+            p[1] = token_ids[1];
+            llm_req_.set_tensor("input_ids", ver_token_ids_);
         } else {
             ov::Tensor ids_t(ov::element::i64, {1, seq_len}, const_cast<int64_t*>(token_ids));
             llm_req_.set_tensor("input_ids", ids_t);
@@ -504,42 +809,129 @@ void Qwen4Engine::run_llm_step(const int64_t* token_ids,
     }
 
     if (seq_len == 1) {
-        int64_t* pos_ptr = dec_pos_ids_.data<int64_t>();
-        const size_t planes = (pos_ids_rank_ == 3) ? pos_ids_dim0_ : 1;
-        for (size_t p = 0; p < planes; ++p) {
-            pos_ptr[p] = static_cast<int64_t>(start_pos);
-        }
+        fill_pos_ids_tensor(dec_pos_ids_, pos_ids_rank_, pos_ids_dim0_, start_pos, 1);
         llm_req_.set_tensor(llm_position_ids_name_, dec_pos_ids_);
+    } else if (seq_len == 2 && use_mtp_) {
+        fill_pos_ids_tensor(ver_pos_ids_, pos_ids_rank_, pos_ids_dim0_, start_pos, 2);
+        llm_req_.set_tensor(llm_position_ids_name_, ver_pos_ids_);
     } else {
         ov::Shape pos_shape =
             (pos_ids_rank_ == 3) ? ov::Shape{pos_ids_dim0_, 1, seq_len} : ov::Shape{1, seq_len};
         ov::Tensor pos_tensor(ov::element::i64, pos_shape);
-        int64_t* pos_ptr = pos_tensor.data<int64_t>();
-        const size_t planes = (pos_ids_rank_ == 3) ? pos_ids_dim0_ : 1;
-        for (size_t p = 0; p < planes; ++p) {
-            int64_t* row = pos_ptr + p * seq_len;
-            for (size_t s = 0; s < seq_len; ++s) {
-                row[s] = static_cast<int64_t>(start_pos + s);
-            }
-        }
+        fill_pos_ids_tensor(pos_tensor, pos_ids_rank_, pos_ids_dim0_, start_pos, seq_len);
         llm_req_.set_tensor(llm_position_ids_name_, pos_tensor);
     }
 
     llm_req_.infer();
 }
 
-int64_t Qwen4Engine::sample_last_logits(float temperature, float top_p) {
-    ov::Tensor logits_tensor = llm_req_.get_tensor(llm_logits_name_);
+void Qwen4Engine::run_mtp_step(const ov::Tensor& hc_hidden,
+                               const int64_t* shifted_ids,
+                               size_t seq_len,
+                               size_t start_pos,
+                               size_t total_mask_len) {
+    if (total_mask_len > mask_buf_.size()) {
+        mask_buf_.resize(total_mask_len, 1);
+    }
+
+    ov::Tensor shifted_embeds = run_text_embed_ids(shifted_ids, seq_len);
+    mtp_req_.set_tensor(mtp_in_hidden_name_, hc_hidden);
+    mtp_req_.set_tensor(mtp_in_embeds_name_, shifted_embeds);
+
+    if (mtp_has_input_ids_) {
+        if (seq_len == 1) {
+            dec_token_id_.data<int64_t>()[0] = shifted_ids[0];
+            mtp_req_.set_tensor("input_ids", dec_token_id_);
+        } else if (seq_len == 2) {
+            int64_t* p = ver_token_ids_.data<int64_t>();
+            p[0] = shifted_ids[0];
+            p[1] = shifted_ids[1];
+            mtp_req_.set_tensor("input_ids", ver_token_ids_);
+        } else {
+            ov::Tensor ids_t(ov::element::i64, {1, seq_len}, const_cast<int64_t*>(shifted_ids));
+            mtp_req_.set_tensor("input_ids", ids_t);
+        }
+    }
+
+    if (mtp_has_mask_) {
+        ov::Tensor mask_tensor(ov::element::i64, {1, total_mask_len}, mask_buf_.data());
+        mtp_req_.set_tensor(mtp_in_mask_name_, mask_tensor);
+    }
+    if (mtp_has_beam_idx_) {
+        mtp_req_.set_tensor(mtp_in_beam_name_, dec_beam_idx_);
+    }
+    if (mtp_has_pos_ids_) {
+        if (seq_len == 1) {
+            fill_pos_ids_tensor(
+                mtp_pos_ids_1_, mtp_pos_ids_rank_, mtp_pos_ids_dim0_, start_pos, 1);
+            mtp_req_.set_tensor(mtp_in_pos_name_, mtp_pos_ids_1_);
+        } else if (seq_len == 2) {
+            fill_pos_ids_tensor(
+                mtp_pos_ids_2_, mtp_pos_ids_rank_, mtp_pos_ids_dim0_, start_pos, 2);
+            mtp_req_.set_tensor(mtp_in_pos_name_, mtp_pos_ids_2_);
+        } else {
+            ov::Shape pos_shape = (mtp_pos_ids_rank_ == 3)
+                                      ? ov::Shape{mtp_pos_ids_dim0_, 1, seq_len}
+                                      : ov::Shape{1, seq_len};
+            ov::Tensor pos_tensor(ov::element::i64, pos_shape);
+            fill_pos_ids_tensor(
+                pos_tensor, mtp_pos_ids_rank_, mtp_pos_ids_dim0_, start_pos, seq_len);
+            mtp_req_.set_tensor(mtp_in_pos_name_, pos_tensor);
+        }
+    }
+
+    mtp_req_.infer();
+}
+
+void Qwen4Engine::snapshot_gdn_states() {
+    auto states = llm_req_.query_state();
+    const size_t count = std::min(states.size(), llm_state_meta_.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (llm_state_meta_[i].is_kv_cache) {
+            continue;
+        }
+        ov::Tensor src = states[i].get_state();
+        const ov::element::Type etype = src.get_element_type();
+        const ov::Shape& sh = src.get_shape();
+        if (!gdn_snap_bufs_[i] || gdn_snap_bufs_[i].get_element_type() != etype ||
+            gdn_snap_bufs_[i].get_shape() != sh) {
+            gdn_snap_bufs_[i] = ov::Tensor(etype, sh);
+        }
+        if (src.get_byte_size() > 0) {
+            src.copy_to(gdn_snap_bufs_[i]);
+        }
+    }
+}
+
+void Qwen4Engine::rollback_llm_states(size_t target_len) {
+    slice_request_kv_states(
+        llm_req_, llm_state_meta_, target_len, kv_tmp_full_bufs_, kv_tmp_sliced_bufs_);
+    auto states = llm_req_.query_state();
+    const size_t count = std::min(states.size(), llm_state_meta_.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (!llm_state_meta_[i].is_kv_cache && gdn_snap_bufs_[i]) {
+            states[i].set_state(gdn_snap_bufs_[i]);
+        }
+    }
+}
+
+int64_t Qwen4Engine::sample_logits_tensor(const ov::Tensor& logits_tensor,
+                                          size_t seq_idx,
+                                          float temperature,
+                                          float top_p,
+                                          std::vector<float>* out_probs) {
     const ov::Shape& shape = logits_tensor.get_shape();
-    if (shape.size() != 3 || shape[1] == 0 || shape[2] == 0) {
+    if (shape.size() != 3 || seq_idx >= shape[1] || shape[2] == 0) {
         throw std::runtime_error("Unexpected logits tensor rank/shape");
     }
-    const size_t seq_len = shape[1];
     const size_t vocab_size = shape[2];
-    const size_t offset = (seq_len - 1) * vocab_size;
+    const size_t offset = seq_idx * vocab_size;
     const bool is_f16 = (logits_tensor.get_element_type() == ov::element::f16);
 
     if (temperature <= 1e-5f) {
+        if (out_probs != nullptr) {
+            out_probs->clear();
+        }
         if (is_f16) {
             const uint16_t* ptr = reinterpret_cast<const uint16_t*>(logits_tensor.data()) + offset;
             return static_cast<int64_t>(argmax_f16_bits(ptr, vocab_size));
@@ -548,82 +940,63 @@ int64_t Qwen4Engine::sample_last_logits(float temperature, float top_p) {
         return static_cast<int64_t>(argmax_f32(ptr, vocab_size));
     }
 
-    std::vector<float> probs(vocab_size);
-    float max_val = -std::numeric_limits<float>::infinity();
-    const float inv_temp = 1.0f / temperature;
+    std::vector<float> local_probs;
+    std::vector<float>& probs = (out_probs != nullptr) ? *out_probs : local_probs;
+    compute_probs_from_logits(logits_tensor, seq_idx, temperature, top_p, probs);
+    return sample_from_probs(probs);
+}
 
-    if (is_f16) {
-        const uint16_t* ptr = reinterpret_cast<const uint16_t*>(logits_tensor.data()) + offset;
-        for (size_t i = 0; i < vocab_size; ++i) {
-            const float v = NgramDirectReader::f16_to_f32(ptr[i]) * inv_temp;
-            probs[i] = v;
-            if (v > max_val) {
-                max_val = v;
-            }
-        }
-    } else {
-        const float* ptr = logits_tensor.data<const float>() + offset;
-        for (size_t i = 0; i < vocab_size; ++i) {
-            const float v = ptr[i] * inv_temp;
-            probs[i] = v;
-            if (v > max_val) {
-                max_val = v;
-            }
-        }
+bool Qwen4Engine::verify_speculative_token(const ov::Tensor& target_logits,
+                                          size_t seq_idx,
+                                          int64_t draft_tok,
+                                          const std::vector<float>& draft_probs,
+                                          float temperature,
+                                          float top_p,
+                                          int64_t& out_verified_tok) {
+    if (temperature <= 1e-5f || draft_probs.empty()) {
+        out_verified_tok = sample_logits_tensor(target_logits, seq_idx, temperature, top_p);
+        return out_verified_tok == draft_tok;
     }
 
-    double sum_exp = 0.0;
-    for (size_t i = 0; i < vocab_size; ++i) {
-        const float e = std::exp(probs[i] - max_val);
-        probs[i] = e;
-        sum_exp += static_cast<double>(e);
-    }
-    const float inv_sum = static_cast<float>(1.0 / sum_exp);
-    for (size_t i = 0; i < vocab_size; ++i) {
-        probs[i] *= inv_sum;
+    std::vector<float> target_probs;
+    compute_probs_from_logits(target_logits, seq_idx, temperature, top_p, target_probs);
+    const size_t vocab_size = target_probs.size();
+    if (draft_tok < 0 || static_cast<size_t>(draft_tok) >= vocab_size ||
+        draft_probs.size() != vocab_size) {
+        out_verified_tok = sample_from_probs(target_probs);
+        return out_verified_tok == draft_tok;
     }
 
-    static thread_local std::mt19937_64 rng(std::random_device{}());
-
-    if (top_p > 0.0f && top_p < 1.0f) {
-        std::vector<uint32_t> idx(vocab_size);
-        std::iota(idx.begin(), idx.end(), 0U);
-        std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
-            return probs[a] > probs[b];
-        });
-
-        float cum = 0.0f;
-        size_t keep = 0;
-        for (size_t i = 0; i < vocab_size; ++i) {
-            cum += probs[idx[i]];
-            ++keep;
-            if (cum >= top_p) {
-                break;
-            }
-        }
-
-        std::uniform_real_distribution<float> dist(0.0f, cum);
-        const float target = dist(rng);
-        float acc = 0.0f;
-        for (size_t i = 0; i < keep; ++i) {
-            acc += probs[idx[i]];
-            if (acc >= target) {
-                return static_cast<int64_t>(idx[i]);
-            }
-        }
-        return static_cast<int64_t>(idx[keep - 1]);
-    }
+    const float p_d = target_probs[static_cast<size_t>(draft_tok)];
+    const float q_d = draft_probs[static_cast<size_t>(draft_tok)];
+    const float alpha = (q_d > 0.0f) ? std::min(1.0f, p_d / q_d) : (p_d > 0.0f ? 1.0f : 0.0f);
 
     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    const float target = dist(rng);
-    float acc = 0.0f;
-    for (size_t i = 0; i < vocab_size; ++i) {
-        acc += probs[i];
-        if (acc >= target) {
-            return static_cast<int64_t>(i);
-        }
+    if (dist(thread_rng()) < alpha) {
+        out_verified_tok = draft_tok;
+        return true;
     }
-    return static_cast<int64_t>(vocab_size - 1);
+
+    double res_sum = 0.0;
+    for (size_t i = 0; i < vocab_size; ++i) {
+        const float r = std::max(0.0f, target_probs[i] - draft_probs[i]);
+        target_probs[i] = r;
+        res_sum += static_cast<double>(r);
+    }
+    if (res_sum <= 1e-12) {
+        compute_probs_from_logits(target_logits, seq_idx, temperature, top_p, target_probs);
+    }
+    out_verified_tok = sample_from_probs(target_probs);
+    return false;
+}
+
+int64_t Qwen4Engine::sample_last_logits(float temperature, float top_p) {
+    ov::Tensor logits_tensor = llm_req_.get_tensor(llm_logits_name_);
+    const ov::Shape& shape = logits_tensor.get_shape();
+    if (shape.size() != 3 || shape[1] == 0) {
+        throw std::runtime_error("Unexpected logits tensor rank/shape");
+    }
+    return sample_logits_tensor(logits_tensor, shape[1] - 1, temperature, top_p);
 }
 
 GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
@@ -671,14 +1044,32 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     size_t cached_len = 0;
     size_t state_token_count = 0;
 
+    bool req_use_mtp = use_mtp_;
+    size_t mtp_state_len = 0;
+    ov::Tensor last_hc_hidden;
+
     if (const PrefixEntry* hit = prefix_cache_.find_longest_match(tokens)) {
         cached_len = hit->token_ids.size();
         HybridPrefixCache::restore_states(llm_req_, *hit);
         const size_t copy_n = std::min(ngram_hist.size(), hit->ngram_history.size());
         std::memcpy(ngram_hist.data(), hit->ngram_history.data(), copy_n * sizeof(int64_t));
         state_token_count = cached_len;
+
+        if (req_use_mtp) {
+            if (hit->has_mtp_state && hit->last_hc_hidden && cached_len >= 1) {
+                HybridPrefixCache::restore_state_list(
+                    mtp_req_, hit->mtp_state_names, hit->mtp_state_tensors);
+                mtp_state_len = cached_len - 1;
+                last_hc_hidden = hit->last_hc_hidden;
+            } else {
+                req_use_mtp = false;
+            }
+        }
     } else {
         llm_req_.reset_state();
+        if (req_use_mtp) {
+            mtp_req_.reset_state();
+        }
     }
 
     double embed_disk_ms = 0.0;
@@ -700,24 +1091,105 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         state_token_count = end_idx;
     };
 
+    size_t tail_begin = cached_len;
     if (config_.enable_prefix_cache && tier1_end > cached_len && tier1_end < prompt_len) {
         prefill_range(cached_len, tier1_end);
+
+        if (req_use_mtp && tier1_end >= 2) {
+            ov::Tensor hc_t1 = llm_req_.get_tensor(llm_hc_hidden_name_);
+            const size_t slice_len = tier1_end - cached_len;
+            ov::Tensor t1_last_hc = extract_hc_slice(hc_t1, slice_len - 1, 1);
+
+            if (cached_len == 0) {
+                ov::Tensor hc_for_mtp = extract_hc_slice(hc_t1, 0, tier1_end - 1);
+                run_mtp_step(hc_for_mtp, tokens.data() + 1, tier1_end - 1, 0, tier1_end - 1);
+                mtp_state_len = tier1_end - 1;
+            } else if (mtp_state_len == cached_len - 1 && last_hc_hidden) {
+                ov::Tensor hc_for_mtp =
+                    (slice_len == 1)
+                        ? last_hc_hidden
+                        : concat_hc_tensors(last_hc_hidden, extract_hc_slice(hc_t1, 0, slice_len - 1));
+                run_mtp_step(hc_for_mtp,
+                             tokens.data() + cached_len,
+                             slice_len,
+                             cached_len - 1,
+                             tier1_end - 1);
+                mtp_state_len = tier1_end - 1;
+            }
+            last_hc_hidden = std::move(t1_last_hc);
+        }
 
         PrefixEntry t1_entry;
         t1_entry.token_ids.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(tier1_end));
         t1_entry.state_tensors =
             HybridPrefixCache::capture_states(llm_req_, t1_entry.state_names, t1_entry.byte_size);
         t1_entry.ngram_history = ngram_hist;
+        if (req_use_mtp && mtp_state_len == tier1_end - 1 && last_hc_hidden) {
+            size_t mtp_bytes = 0;
+            t1_entry.mtp_state_tensors =
+                HybridPrefixCache::capture_states(mtp_req_, t1_entry.mtp_state_names, mtp_bytes);
+            t1_entry.last_hc_hidden = last_hc_hidden;
+            t1_entry.has_mtp_state = true;
+            t1_entry.byte_size += mtp_bytes + t1_entry.last_hc_hidden.get_byte_size();
+        }
         t1_entry.is_tier1_static = true;
         t1_entry.tier1_group_hash = tier1_group_hash;
         prefix_cache_.insert(std::move(t1_entry));
 
+        tail_begin = tier1_end;
         prefill_range(tier1_end, prompt_len);
     } else {
         prefill_range(cached_len, prompt_len);
     }
 
     int64_t next_tok = sample_last_logits(req.temperature, req.top_p);
+
+    int64_t draft_tok = 0;
+    bool has_draft = false;
+    std::vector<float> draft_probs;
+
+    if (req_use_mtp) {
+        ov::Tensor hc_tail = llm_req_.get_tensor(llm_hc_hidden_name_);
+        const size_t tail_len = hc_tail.get_shape()[1];
+        ov::Tensor prev_last_hc = last_hc_hidden;
+        last_hc_hidden = extract_hc_slice(hc_tail, tail_len - 1, 1);
+
+        if ((req.ignore_eos || stop_token_ids_.count(next_tok) == 0) && req.max_tokens > 1) {
+            std::vector<int64_t> shifted;
+            ov::Tensor hc_in;
+            size_t mtp_start_pos = 0;
+
+            if (mtp_state_len == 0 && tail_begin == 0) {
+                shifted.reserve(prompt_len);
+                for (size_t i = 1; i < prompt_len; ++i) {
+                    shifted.push_back(tokens[i]);
+                }
+                shifted.push_back(next_tok);
+                hc_in = hc_tail;
+                mtp_start_pos = 0;
+            } else if (tail_begin > 0 && mtp_state_len == tail_begin - 1 && prev_last_hc) {
+                shifted.reserve(tail_len + 1);
+                for (size_t i = tail_begin; i < prompt_len; ++i) {
+                    shifted.push_back(tokens[i]);
+                }
+                shifted.push_back(next_tok);
+                hc_in = concat_hc_tensors(prev_last_hc, hc_tail);
+                mtp_start_pos = tail_begin - 1;
+            }
+
+            if (!shifted.empty()) {
+                run_mtp_step(hc_in, shifted.data(), shifted.size(), mtp_start_pos, prompt_len);
+                mtp_state_len = prompt_len;
+                draft_tok = sample_logits_tensor(
+                    mtp_req_.get_tensor(mtp_out_logits_name_),
+                    0,
+                    req.temperature,
+                    req.top_p,
+                    (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+                has_draft = true;
+            }
+        }
+    }
 
     const bool has_tools = req.tools.is_array() && !req.tools.empty();
     ToolCallStreamParser stream_parser(has_tools);
@@ -734,16 +1206,14 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     std::string prev_safe_text;
     bool aborted = false;
 
-    const auto t_dec_start = std::chrono::steady_clock::now();
-
-    for (int step = 0; step < req.max_tokens; ++step) {
-        if (!req.ignore_eos && stop_token_ids_.count(next_tok) > 0) {
+    auto emit_token = [&](int64_t tok) -> bool {
+        if (!req.ignore_eos && stop_token_ids_.count(tok) > 0) {
             result.finish_reason = "stop";
-            break;
+            return true;
         }
 
-        generated_ids.push_back(next_tok);
-        tokens.push_back(next_tok);
+        generated_ids.push_back(tok);
+        tokens.push_back(tok);
 
         const std::string decoded = detokenize_unlocked(generated_ids);
         std::string safe_text = decoded;
@@ -785,7 +1255,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                     StreamTokenEvent ev{parsed.content_delta, std::move(parsed.completed_tool_calls)};
                     if (!on_event(ev)) {
                         aborted = true;
-                        break;
+                        return true;
                     }
                 }
             }
@@ -793,18 +1263,130 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
 
         if (hit_stop_str) {
             result.finish_reason = "stop";
-            break;
+            return true;
         }
-        if (step == req.max_tokens - 1) {
-            break;
+        if (static_cast<int>(generated_ids.size()) >= req.max_tokens) {
+            return true;
         }
+        return false;
+    };
 
-        const size_t cur_pos = tokens.size() - 1;
-        EmbedOutputs dec_embeds = run_embed_decode_step(next_tok, ngram_hist);
-        run_llm_step(&next_tok, 1, cur_pos, tokens.size(), dec_embeds);
-        state_token_count = tokens.size();
+    const auto t_dec_start = std::chrono::steady_clock::now();
 
-        next_tok = sample_last_logits(req.temperature, req.top_p);
+    bool done = emit_token(next_tok);
+    ov::Tensor pending_accept_hc0;
+
+    while (!done && static_cast<int>(generated_ids.size()) < req.max_tokens) {
+        const bool can_spec =
+            req_use_mtp && has_draft && (req.ignore_eos || stop_token_ids_.count(draft_tok) == 0);
+
+        if (can_spec) {
+            const size_t cur_pos = state_token_count;
+            snapshot_gdn_states();
+            std::vector<int64_t> hist_snap = ngram_hist;
+
+            EmbedOutputs ver_embeds = run_embed_verify_pair(next_tok, draft_tok, ngram_hist);
+            const int64_t pair_ids[2] = {next_tok, draft_tok};
+            run_llm_step(pair_ids, 2, cur_pos, cur_pos + 2, ver_embeds);
+            state_token_count = cur_pos + 2;
+
+            ov::Tensor logits_pair = llm_req_.get_tensor(llm_logits_name_);
+            int64_t verified_tok = 0;
+            const bool accepted = verify_speculative_token(
+                logits_pair, 0, draft_tok, draft_probs, req.temperature, req.top_p, verified_tok);
+            ++result.mtp_total;
+            ++mtp_drafted_total_;
+
+            if (accepted) {
+                ++result.mtp_accepted;
+                ++mtp_accepted_total_;
+
+                const int64_t bonus_tok =
+                    sample_logits_tensor(logits_pair, 1, req.temperature, req.top_p);
+                ov::Tensor hc_pair = llm_req_.get_tensor(llm_hc_hidden_name_);
+                last_hc_hidden = extract_hc_slice(hc_pair, 1, 1);
+
+                done = emit_token(verified_tok);
+                if (!done) {
+                    done = emit_token(bonus_tok);
+                }
+
+                if (!done) {
+                    const int64_t mtp_ids[2] = {verified_tok, bonus_tok};
+                    run_mtp_step(hc_pair, mtp_ids, 2, cur_pos, cur_pos + 2);
+                    mtp_state_len = cur_pos + 2;
+                    draft_tok = sample_logits_tensor(
+                        mtp_req_.get_tensor(mtp_out_logits_name_),
+                        0,
+                        req.temperature,
+                        req.top_p,
+                        (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+                    has_draft = true;
+                    next_tok = bonus_tok;
+                } else {
+                    pending_accept_hc0 = extract_hc_slice(hc_pair, 0, 1);
+                    has_draft = false;
+                }
+            } else {
+                rollback_llm_states(cur_pos);
+                ngram_hist = std::move(hist_snap);
+                state_token_count = cur_pos;
+
+                EmbedOutputs dec_embeds = run_embed_decode_step(next_tok, ngram_hist);
+                run_llm_step(&next_tok, 1, cur_pos, cur_pos + 1, dec_embeds);
+                state_token_count = cur_pos + 1;
+
+                ov::Tensor hc_1 = llm_req_.get_tensor(llm_hc_hidden_name_);
+                last_hc_hidden = extract_hc_slice(hc_1, 0, 1);
+
+                done = emit_token(verified_tok);
+                if (!done) {
+                    run_mtp_step(hc_1, &verified_tok, 1, cur_pos, cur_pos + 1);
+                    mtp_state_len = cur_pos + 1;
+                    draft_tok = sample_logits_tensor(
+                        mtp_req_.get_tensor(mtp_out_logits_name_),
+                        0,
+                        req.temperature,
+                        req.top_p,
+                        (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+                    has_draft = true;
+                    next_tok = verified_tok;
+                } else {
+                    has_draft = false;
+                }
+            }
+        } else {
+            const size_t cur_pos = state_token_count;
+            EmbedOutputs dec_embeds = run_embed_decode_step(next_tok, ngram_hist);
+            run_llm_step(&next_tok, 1, cur_pos, cur_pos + 1, dec_embeds);
+            state_token_count = cur_pos + 1;
+
+            const int64_t sampled = sample_logits_tensor(
+                llm_req_.get_tensor(llm_logits_name_), 0, req.temperature, req.top_p);
+
+            ov::Tensor hc_1;
+            if (req_use_mtp) {
+                hc_1 = llm_req_.get_tensor(llm_hc_hidden_name_);
+                last_hc_hidden = extract_hc_slice(hc_1, 0, 1);
+            }
+
+            done = emit_token(sampled);
+            next_tok = sampled;
+
+            if (!done && req_use_mtp) {
+                run_mtp_step(hc_1, &next_tok, 1, cur_pos, cur_pos + 1);
+                mtp_state_len = cur_pos + 1;
+                draft_tok = sample_logits_tensor(
+                    mtp_req_.get_tensor(mtp_out_logits_name_),
+                    0,
+                    req.temperature,
+                    req.top_p,
+                    (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+                has_draft = true;
+            } else {
+                has_draft = false;
+            }
+        }
     }
 
     if (!aborted) {
@@ -830,6 +1412,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         state_token_count >= prefix_cache_.min_prefix_tokens() &&
         state_token_count > cached_len &&
         state_token_count != tier1_end) {
+        bool allow_t2_insert = true;
         PrefixEntry t2_entry;
         t2_entry.token_ids.assign(
             tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(state_token_count));
@@ -838,7 +1421,40 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         t2_entry.ngram_history = ngram_hist;
         t2_entry.is_tier1_static = false;
         t2_entry.tier1_group_hash = tier1_group_hash;
-        prefix_cache_.insert(std::move(t2_entry));
+
+        if (req_use_mtp) {
+            const size_t M = state_token_count;
+            if (mtp_state_len + 2 == M && pending_accept_hc0 && M >= 2) {
+                run_mtp_step(pending_accept_hc0, &tokens[M - 1], 1, M - 2, M - 1);
+                mtp_state_len = M - 1;
+            } else if (mtp_state_len == M && M >= 2) {
+                const bool mtp_all_kv = std::all_of(
+                    mtp_state_meta_.begin(),
+                    mtp_state_meta_.end(),
+                    [](const StateSlotMeta& m) { return m.is_kv_cache; });
+                if (mtp_all_kv) {
+                    std::vector<ov::Tensor> tmp_full;
+                    std::vector<ov::Tensor> tmp_sliced;
+                    slice_request_kv_states(mtp_req_, mtp_state_meta_, M - 1, tmp_full, tmp_sliced);
+                    mtp_state_len = M - 1;
+                }
+            }
+
+            if (mtp_state_len == M - 1 && last_hc_hidden) {
+                size_t mtp_bytes = 0;
+                t2_entry.mtp_state_tensors =
+                    HybridPrefixCache::capture_states(mtp_req_, t2_entry.mtp_state_names, mtp_bytes);
+                t2_entry.last_hc_hidden = last_hc_hidden;
+                t2_entry.has_mtp_state = true;
+                t2_entry.byte_size += mtp_bytes + t2_entry.last_hc_hidden.get_byte_size();
+            } else {
+                allow_t2_insert = false;
+            }
+        }
+
+        if (allow_t2_insert) {
+            prefix_cache_.insert(std::move(t2_entry));
+        }
     }
 
     const auto t_end = std::chrono::steady_clock::now();
@@ -853,8 +1469,14 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
               << ", gpu=" << static_cast<int>(gpu_prefill_ms) << "ms"
               << ", ttft=" << static_cast<int>(embed_disk_ms + gpu_prefill_ms) << "ms)"
               << " | tg=" << result.completion_tokens << " @ "
-              << (static_cast<double>(result.completion_tokens) / dec_sec) << " tok/s"
-              << " | total=" << static_cast<int>(total_ms) << "ms"
+              << (static_cast<double>(result.completion_tokens) / dec_sec) << " tok/s";
+    if (result.mtp_total > 0) {
+        const double pct = 100.0 * static_cast<double>(result.mtp_accepted) /
+                           static_cast<double>(result.mtp_total);
+        std::cout << " | mtp=" << result.mtp_accepted << "/" << result.mtp_total
+                  << " (" << static_cast<int>(pct) << "%)";
+    }
+    std::cout << " | total=" << static_cast<int>(total_ms) << "ms"
               << " | ngram(hit=" << reader_->hits() << ", miss=" << reader_->misses() << ")"
               << " | pcache=" << (prefix_cache_.current_bytes() / (1024.0 * 1024.0)) << " MiB"
               << " (" << prefix_cache_.size() << " entries)" << std::endl;

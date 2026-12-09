@@ -24,7 +24,9 @@ struct EngineConfig {
     std::filesystem::path model_dir = "Qwen4-35B-A3B-int4-ov";
     std::string model_id = "OpenVINO/Qwen4-35B-A3B-int4-ov";
     std::string llm_device = "GPU";
+    std::string mtp_device;
     std::string tokenizers_ext_path;
+    bool enable_mtp = true;
     bool enable_prefix_cache = true;
     size_t max_prefix_cache_mb = 1024;
     size_t min_prefix_tokens = 64;
@@ -52,6 +54,8 @@ struct GenerationResult {
     size_t prompt_tokens = 0;
     size_t completion_tokens = 0;
     size_t cached_prefix_tokens = 0;
+    size_t mtp_accepted = 0;
+    size_t mtp_total = 0;
     double embed_disk_ms = 0.0;
     double gpu_prefill_ms = 0.0;
     double decode_ms = 0.0;
@@ -112,6 +116,20 @@ public:
         return reader_ ? reader_->misses() : 0;
     }
 
+    bool mtp_enabled() const {
+        return use_mtp_;
+    }
+
+    uint64_t mtp_accepted_total() const {
+        std::lock_guard<std::mutex> lock(engine_mutex_);
+        return mtp_accepted_total_;
+    }
+
+    uint64_t mtp_drafted_total() const {
+        std::lock_guard<std::mutex> lock(engine_mutex_);
+        return mtp_drafted_total_;
+    }
+
 private:
     std::vector<int64_t> tokenize_unlocked(const std::string& text);
     std::string detokenize_unlocked(const std::vector<int64_t>& ids);
@@ -130,11 +148,40 @@ private:
 
     EmbedOutputs run_embed_decode_step(int64_t token_id, std::vector<int64_t>& ngram_hist);
 
+    EmbedOutputs run_embed_verify_pair(int64_t tok0,
+                                       int64_t tok1,
+                                       std::vector<int64_t>& ngram_hist);
+
+    ov::Tensor run_text_embed_ids(const int64_t* ids, size_t seq_len);
+
     void run_llm_step(const int64_t* token_ids,
                       size_t seq_len,
                       size_t start_pos,
                       size_t total_seq_len,
                       const EmbedOutputs& embeds);
+
+    void run_mtp_step(const ov::Tensor& hc_hidden,
+                      const int64_t* shifted_ids,
+                      size_t seq_len,
+                      size_t start_pos,
+                      size_t total_mask_len);
+
+    void snapshot_gdn_states();
+    void rollback_llm_states(size_t target_len);
+
+    int64_t sample_logits_tensor(const ov::Tensor& logits_tensor,
+                                 size_t seq_idx,
+                                 float temperature,
+                                 float top_p,
+                                 std::vector<float>* out_probs = nullptr);
+
+    bool verify_speculative_token(const ov::Tensor& target_logits,
+                                  size_t seq_idx,
+                                  int64_t draft_tok,
+                                  const std::vector<float>& draft_probs,
+                                  float temperature,
+                                  float top_p,
+                                  int64_t& out_verified_tok);
 
     int64_t sample_last_logits(float temperature, float top_p);
 
@@ -153,7 +200,7 @@ private:
     bool detok_in_is_i32_ = false;
     std::string tok_out_name_;
 
-    // Submodels (prefill + dedicated seq_len=1 decode requests)
+    // Submodels (prefill + dedicated seq_len=1 decode + seq_len=2 verify requests)
     ov::InferRequest text_embed_req_;
     ov::InferRequest hash_req_;
     ov::InferRequest post_req_;
@@ -162,7 +209,12 @@ private:
     ov::InferRequest hash_dec_req_;
     ov::InferRequest post_dec_req_;
 
+    ov::InferRequest text_embed_ver_req_;
+    ov::InferRequest hash_ver_req_;
+    ov::InferRequest post_ver_req_;
+
     ov::InferRequest llm_req_;
+    ov::InferRequest mtp_req_;
 
     // Dynamically inspected model signatures
     std::string text_embed_in_name_ = "input";
@@ -187,20 +239,53 @@ private:
     std::string llm_position_ids_name_ = "position_ids";
     std::string llm_beam_idx_name_ = "beam_idx";
     std::string llm_logits_name_ = "logits";
+    std::string llm_hc_hidden_name_ = "hc_hidden_states";
     size_t pos_ids_rank_ = 3;
     size_t pos_ids_dim0_ = 4;
 
-    // Persistent zero-copy decode buffers
+    // MTP model state & signatures
+    bool use_mtp_ = false;
+    bool mtp_has_input_ids_ = false;
+    bool mtp_has_mask_ = true;
+    bool mtp_has_pos_ids_ = true;
+    bool mtp_has_beam_idx_ = true;
+    std::string mtp_in_hidden_name_ = "hidden_states";
+    std::string mtp_in_embeds_name_ = "inputs_embeds";
+    std::string mtp_in_mask_name_ = "attention_mask";
+    std::string mtp_in_pos_name_ = "position_ids";
+    std::string mtp_in_beam_name_ = "beam_idx";
+    std::string mtp_out_logits_name_ = "logits";
+    size_t mtp_pos_ids_rank_ = 3;
+    size_t mtp_pos_ids_dim0_ = 4;
+
+    // Persistent zero-copy decode & verify buffers
     ov::Tensor dec_token_id_;
     ov::Tensor dec_ngram_hist_;
     ov::Tensor dec_gathered_;
     ov::Tensor dec_pos_ids_;
     ov::Tensor dec_beam_idx_;
+
+    ov::Tensor ver_token_ids_;
+    ov::Tensor ver_ngram_hist_;
+    ov::Tensor ver_gathered_;
+    ov::Tensor ver_pos_ids_;
+
+    ov::Tensor mtp_pos_ids_1_;
+    ov::Tensor mtp_pos_ids_2_;
     std::vector<int64_t> mask_buf_;
 
-    // Stop tokens & RNG
+    // Selective rollback metadata & pre-allocated buffers
+    std::vector<StateSlotMeta> llm_state_meta_;
+    std::vector<StateSlotMeta> mtp_state_meta_;
+    std::vector<ov::Tensor> gdn_snap_bufs_;
+    std::vector<ov::Tensor> kv_tmp_full_bufs_;
+    std::vector<ov::Tensor> kv_tmp_sliced_bufs_;
+
+    // Stop tokens & cumulative MTP counters
     std::unordered_set<int64_t> stop_token_ids_;
     int64_t im_end_token_id_ = -1;
+    uint64_t mtp_accepted_total_ = 0;
+    uint64_t mtp_drafted_total_ = 0;
 };
 
 }  // namespace qwen4
