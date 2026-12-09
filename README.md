@@ -1,6 +1,6 @@
-# Qwen4-35B-A3B OpenVINO Direct-I/O Runner & OpenAI-Compatible Server
+# Qwen4-35B-A3B Zero-Python C++17 OpenVINO Runner (`qwen4-ov-cpp`)
 
-A lightweight, cache-bypassing OpenVINO runner and OpenAI-compatible FastAPI server engineered to run **Qwen4-35B-A3B** (`OpenVINO/Qwen4-35B-A3B-int4-ov`) on **32 GB unified-memory Intel Core Ultra systems** (such as the Intel Core Ultra X7 358H with Intel Arc B390 iGPU) without OS page-cache swap thrashing.
+A standalone, zero-Python C++17 OpenVINO runner and OpenAI-compatible HTTP/SSE server engineered to run **Qwen4-35B-A3B** (`OpenVINO/Qwen4-35B-A3B-int4-ov`) on **32 GB unified-memory Intel Core Ultra systems** (such as the Intel Core Ultra X7 358H with Intel Arc B390 iGPU) without OS page-cache swap thrashing.
 
 ---
 
@@ -9,62 +9,67 @@ A lightweight, cache-bypassing OpenVINO runner and OpenAI-compatible FastAPI ser
 Qwen4-35B-A3B combines a 35B Mixture-of-Experts (3B active) backbone with a massive **~20.5B-parameter Layer 2 n-gram (Engram) lookup table** (`160,003,584 × 128` rows, `~19.4 GiB` in INT8).
 
 * **OVMS (OpenVINO Model Server)** does not currently support streaming the n-gram embedding table from disk, causing out-of-memory failures on 32 GB unified-RAM machines.
-* **`openvino-genai` (nightly)** loads `openvino_ngram_embeddings_model.bin` via OS `mmap`, which gradually floods the OS page cache with mapped SSD pages—crowding out Arc iGPU model weights and triggering severe swap thrashing on long prompts or multi-turn coding sessions.
+* **`openvino-genai`** loads `openvino_ngram_embeddings_model.bin` via OS `mmap`, which gradually floods the OS page cache with mapped SSD pages—crowding out Arc iGPU model weights and triggering severe swap thrashing on long prompts or multi-turn coding sessions.
 
-**This runner solves both bottlenecks** by parsing the exact byte offsets of the n-gram table and per-row `float16` quantization scales directly from `openvino_ngram_embeddings_model.xml` and reading only the 16 required rows per token from the NVMe SSD using **unbuffered direct I/O** (`O_DIRECT` on Linux, `FILE_FLAG_NO_BUFFERING` on Windows) paired with a strictly bounded ~256 MB hot-row cache.
+**`qwen4-ov-cpp` solves both bottlenecks in native C++17** by parsing the exact byte offsets of the n-gram table and per-row `float16` quantization scales directly from `openvino_ngram_embeddings_model.xml`, reading only the required rows per token from the NVMe SSD using **unbuffered direct I/O** (`O_DIRECT` + 4 KB page-aligned bounce buffers) paired with a strictly bounded ~274 MiB direct-mapped hot-row cache and two-tier hybrid KV/recurrent prefix caching.
 
 ---
 
 ## Architecture
 
-1. **Zero-Copy XML Offset Discovery (`inspect_and_split_ngram_xml`):**
-   * Parses `openvino_ngram_embeddings_model.xml` on first startup without mapping the `19.4 GiB` `.bin` file.
-   * Extracts the exact byte offset of the `int8` embedding table and loads the `~305 MB` `float16` per-row dequantization scale vector into RAM.
-   * Splits `openvino_ngram_embeddings_model.xml` into two tiny (`<50 KB`) math-only submodels (`ngram_hasher_only.xml` and `ngram_post_only.xml`) so OpenVINO computes the exact 16 bigram/trigram row indices per token and post-gather projection while Python handles the unbuffered SSD read in between.
-2. **Cache-Bypassing NVMe Reader (`UnbufferedBinReader`):**
-   * Uses `libc.pread` with `os.O_DIRECT` (Linux) or `CreateFileW` with `FILE_FLAG_NO_BUFFERING` (Windows) and 4 KB page-aligned `mmap` bounce buffers—consuming **0 bytes** of OS file cache.
-   * Deduplicates repeated row IDs via `np.unique` and parallelizes prefill disk reads across a configurable worker pool (`IO_WORKERS=12`).
-   * Maintains a strictly capped FIFO hot-row cache (`MAX_CACHE_ROWS=2_000_000`, ~256 MB) to accelerate frequent English and code n-grams.
-3. **Intel Arc iGPU Execution (`openvino_language_model.xml`):**
-   * Compiles the slimmed 35B-A3B INT4 MoE backbone onto `"GPU"` with `KV_CACHE_PRECISION="u8"` and persistent shader caching (`ov_gpu_cache`).
-4. **OpenAI-Compatible Streaming & Tool-Calling API:**
-   * Exposes `/v1/chat/completions` (SSE streaming & non-streaming) and `/v1/models` with `<tool_call>` parsing for **Cline**, **Roo Code**, **Continue**, and **OpenCode**.
-
----
-
-## Benchmark Results (Intel Core Ultra X7 358H / Arc B390 / 32 GB RAM)
-
-Measured with `llm-benchy` on `OpenVINO/Qwen4-35B-A3B-int4-ov`:
-
-| Test | Throughput (`t/s`) | Peak (`t/s`) | TTFT (`ms`) | RAM Behavior |
-| :--- | :---: | :---: | :---: | :--- |
-| **`pp512` (Prompt Prefill)** | `343.31 ± 10.11` | — | `1495.33 ± 43.25` | Bounded (~21–24 GB total) |
-| **`tg128` (Token Generation)** | `22.75 ± 0.12` | `23.00` | — | Zero OS page-cache bloat |
+1. **Zero-Copy XML Offset Discovery & IR Graph Slicing (`xml_meta`):**
+   * Parses `openvino_ngram_embeddings_model.xml` on startup without mapping the `.bin` file.
+   * Extracts the exact byte offset of the `int8` embedding table and loads the `~305 MiB` `float16` per-row dequantization scale vector into RAM.
+   * Automatically slices `openvino_ngram_embeddings_model.xml` into `ngram_hasher_only.xml` and `ngram_post_only.xml` on first run so OpenVINO computes the n-gram row indices and post-gather projection while C++ handles unbuffered NVMe reads in between.
+2. **Cache-Bypassing NVMe Reader (`NgramDirectReader`):**
+   * Uses `pread` with `O_DIRECT` and per-OpenMP-thread 4 KB-aligned 8 KB bounce buffers—consuming **0 bytes** of OS page cache.
+   * Maintains a `2,097,152`-slot (`2^21`, ~274 MiB) direct-mapped `int8` hot-row cache guarded by 1-byte per-slot atomic spinlocks.
+   * Dequantizes `int8` rows × `float16` scales using hardware **F16C + AVX2** intrinsics (`_mm256_cvtph_ps`, `_mm256_cvtepi8_epi32`, `_mm256_mul_ps`, `_mm256_cvtps_ph`) directly into persistent `ov::Tensor` buffers.
+3. **Two-Tier Hybrid KV / Recurrent Prefix Cache (`HybridPrefixCache`):**
+   * Captures and restores OpenVINO `VariableState` tensors (both 10 full-attention GQA KV caches and 30 GatedDeltaNet recurrent states) alongside rolling `ngram_history` inside a strict `MAX_PREFIX_CACHE_MB=1024` LRU RAM budget.
+   * Tier 1 caches the static system prompt + `<tools>` prefix across sessions; Tier 2 caches the latest multi-turn conversation checkpoint so follow-up turns prefill only the new delta tokens.
+4. **Intel Arc iGPU Execution & Native Tokenization (`Qwen4Engine`):**
+   * Loads `libopenvino_tokenizers.so` to run `openvino_tokenizer.xml` and `openvino_detokenizer.xml` on `"CPU"`.
+   * Compiles `openvino_language_model.xml` on `"GPU"` with `PERFORMANCE_HINT=LATENCY`, persistent shader caching (`ov_gpu_cache`), and `KV_CACHE_PRECISION=f16` (when prefix caching is enabled) or `u8` (when `ENABLE_PREFIX_CACHE=0`).
+   * Uses persistent `seq_len=1` `ov::Tensor` bindings during decode for zero-allocation token generation.
+5. **OpenAI-Compatible Streaming & Tool-Calling API (`main.cpp` + `chat_template`):**
+   * Exposes `/health`, `/v1/models`, and `/v1/chat/completions` (SSE streaming & non-streaming) via `cpp-httplib` and `nlohmann/json`, with Qwen4 XML `<function=NAME><parameter=KEY>VALUE</parameter></function>` tool-call parsing for **Cline**, **Roo Code**, **Continue**, and **OpenCode**.
 
 ---
 
 ## Quick Start
 
-### 1. Create Virtual Environment & Install Dependencies
+### 1. Download Standalone OpenVINO C++ SDK & Build `qwen4-ov-cpp`
+
+No Python virtual environment is required. Fetch the OpenVINO C++ headers, runtime plugins, `libopenvino_tokenizers.so`, and bundled oneTBB into `third_party/openvino/`, then build:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate  # On Windows: .\.venv\Scripts\Activate.ps1
-
-pip install -r requirements.txt
+./scripts/fetch-openvino.sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
 ```
+*(Pass `--version 2027.0.0.0.dev20261208` or `--platform ubuntu22_x86_64` to `fetch-openvino.sh` if needed, or pass `-DOPENVINO_DIR=/path/to/openvino` / `-DOPENVINO_LIB_DIR=/path/to/libs` to CMake to use a custom SDK path.)*
 
 ### 2. Download the OpenVINO Checkpoint
 
 ```bash
-pip install huggingface_hub
 huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3B-int4-ov
 ```
 
-### 3. Start the OpenAI-Compatible Server
+### 3. Verify & Start the OpenAI-Compatible Server
 
 ```bash
-python3 qwen4_ov_directio.py
+# Self-test ChatML formatter & XML tool-call parser (no model required)
+./build/qwen4-ov-cpp --test-chat-template
+
+# Verify O_DIRECT + F16C/AVX2 n-gram dequantization accuracy
+./build/qwen4-ov-cpp --verify-ngram 12345
+
+# Single-prompt CLI test
+./build/qwen4-ov-cpp --prompt "Write a C++ quicksort"
+
+# Start OpenAI-compatible HTTP/SSE server
+./build/qwen4-ov-cpp
 ```
 
 *(Note: The first launch compiles OpenVINO GPU shaders into `Qwen4-35B-A3B-int4-ov/ov_gpu_cache`, which takes ~1–2 minutes. Subsequent startups take a few seconds.)*
@@ -77,10 +82,12 @@ python3 qwen4_ov_directio.py
 | :--- | :--- | :--- |
 | `MODEL_DIR` | `Qwen4-35B-A3B-int4-ov` | Path to the downloaded OpenVINO IR model directory |
 | `MODEL_ID` | `OpenVINO/Qwen4-35B-A3B-int4-ov` | Model identifier advertised on `/v1/models` |
-| `HOST` | `0.0.0.0` | Bind address for FastAPI / Uvicorn |
+| `HOST` | `0.0.0.0` | Bind address for HTTP server |
 | `PORT` | `8000` | HTTP server port |
-| `IO_WORKERS` | `12` | Number of parallel threads for `O_DIRECT` prefill SSD reads |
-| `MAX_CACHE_ROWS` | `2000000` | Maximum hot n-gram rows cached in RAM (~256 MB cap) |
+| `ENABLE_PREFIX_CACHE` | `1` | `1` enables two-tier hybrid KV/GatedDeltaNet/`ngram_history` prefix caching (`f16` KV); `0` disables it (`u8` KV) |
+| `MAX_PREFIX_CACHE_MB` | `1024` | Hard LRU RAM cap (MiB) for prefix state snapshots |
+| `LLM_DEVICE` | `GPU` | Target OpenVINO device for `openvino_language_model.xml` |
+| `OV_TOKENIZERS_PATH` | *(auto)* | Explicit path to `libopenvino_tokenizers.so` |
 
 ---
 
@@ -116,5 +123,11 @@ llm-benchy --base-url http://localhost:8000/v1 --model OpenVINO/Qwen4-35B-A3B-in
 
 ## Files
 
-* `qwen4_ov_directio.py` — Production OpenAI-compatible FastAPI server with multi-threaded `O_DIRECT` NVMe n-gram streaming, bounded hot-row cache, and tool-calling support.
-* `requirements.txt` — Python dependencies.
+* `scripts/fetch-openvino.sh` — Downloads standalone OpenVINO C++ headers, runtime plugins, `libopenvino_tokenizers.so`, and oneTBB into `third_party/openvino/`.
+* `CMakeLists.txt` — C++17 build configuration with OpenVINO SDK and `FetchContent` (`cpp-httplib`, `nlohmann/json`) setup.
+* `src/xml_meta.hpp` / `src/xml_meta.cpp` — XML byte-offset parser and automatic n-gram IR graph slicer.
+* `src/ngram_direct_io.hpp` / `src/ngram_direct_io.cpp` — OpenMP `O_DIRECT` NVMe reader, 2M-slot bounded cache, and F16C/AVX2 dequantizer.
+* `src/chat_template.hpp` / `src/chat_template.cpp` — Qwen4 ChatML formatter and streaming/batch XML `<function=...>` tool-call parser.
+* `src/prefix_cache.hpp` / `src/prefix_cache.cpp` — Two-tier LRU hybrid `VariableState` + `ngram_history` prefix cache.
+* `src/qwen4_engine.hpp` / `src/qwen4_engine.cpp` — OpenVINO CPU/GPU pipeline, zero-copy decode buffers, and sampling.
+* `src/main.cpp` — CLI runner and OpenAI-compatible HTTP/SSE server.
