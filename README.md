@@ -125,7 +125,6 @@ llm-benchy --base-url http://localhost:8000/v1 --model OpenVINO/Qwen4-35B-A3B-in
 
 * `scripts/fetch-openvino.sh` — Downloads standalone OpenVINO C++ headers, runtime plugins, `libopenvino_tokenizers.so`, and oneTBB into `third_party/openvino/`.
 * `CMakeLists.txt` — C++17 build configuration with OpenVINO SDK and `FetchContent` (`cpp-httplib`, `nlohmann/json`) setup.
-* `include/openvino/core/version.hpp` — Fallback OpenVINO `2027.0.0` version header shim (used only when compiling against raw `third_party/openvino_src` instead of `fetch-openvino.sh`).
 * `src/xml_meta.hpp` / `src/xml_meta.cpp` — XML byte-offset parser and automatic n-gram IR graph slicer.
 * `src/ngram_direct_io.hpp` / `src/ngram_direct_io.cpp` — OpenMP `O_DIRECT` NVMe reader, 2M-slot bounded cache, and F16C/AVX2 dequantizer.
 * `src/chat_template.hpp` / `src/chat_template.cpp` — Qwen4 ChatML formatter and streaming/batch XML `<function=...>` tool-call parser.

@@ -21,28 +21,16 @@ endif()
 set(OPENVINO_DIR "${_default_ov_dir}"
     CACHE PATH "Path to downloaded OpenVINO runtime SDK root (containing runtime/include and runtime/lib)")
 
-set(OPENVINO_SRC_DIR "${CMAKE_SOURCE_DIR}/third_party/openvino_src"
-    CACHE PATH "Fallback path to OpenVINO source tree if OPENVINO_DIR headers are absent")
-
-set(_ov_include_dirs "")
-if(EXISTS "${OPENVINO_DIR}/runtime/include/openvino/openvino.hpp")
-    list(APPEND _ov_include_dirs
-        "${OPENVINO_DIR}/runtime/include"
-        "${CMAKE_SOURCE_DIR}/src"
-    )
-elseif(EXISTS "${OPENVINO_SRC_DIR}/src/inference/include/openvino/openvino.hpp")
-    # Local include/ must appear before OpenVINO's src/core/include so version.hpp shim takes precedence
-    list(APPEND _ov_include_dirs
-        "${CMAKE_SOURCE_DIR}/include"
-        "${OPENVINO_SRC_DIR}/src/inference/include"
-        "${OPENVINO_SRC_DIR}/src/core/include"
-        "${CMAKE_SOURCE_DIR}/src"
-    )
-else()
+if(NOT EXISTS "${OPENVINO_DIR}/runtime/include/openvino/openvino.hpp")
     message(FATAL_ERROR
-        "OpenVINO C++ headers not found. Run ./scripts/fetch-openvino.sh "
-        "or pass -DOPENVINO_DIR=/path/to/openvino.")
+        "OpenVINO C++ headers not found under OPENVINO_DIR=${OPENVINO_DIR}. "
+        "Run ./scripts/fetch-openvino.sh or pass -DOPENVINO_DIR=/path/to/openvino.")
 endif()
+
+set(_ov_include_dirs
+    "${OPENVINO_DIR}/runtime/include"
+    "${CMAKE_SOURCE_DIR}/src"
+)
 
 # Discover OpenVINO runtime library directory (zero .venv dependency)
 set(_ov_lib_candidates "")
