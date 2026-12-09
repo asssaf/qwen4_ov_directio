@@ -5,3 +5,5 @@ openvino-tokenizers>=2026.3.0
 transformers>=4.51.0
 numpy>=1.26.0
 jinja2
+fastapi
+uvicorn
