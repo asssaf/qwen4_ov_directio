@@ -13,23 +13,45 @@ find_package(OpenMP REQUIRED)
 find_package(Threads REQUIRED)
 include(FetchContent)
 
-set(OPENVINO_SRC_DIR "${CMAKE_SOURCE_DIR}/third_party/openvino_src"
-    CACHE PATH "Path to OpenVINO source tree providing C++ public headers")
+# Locate standalone OpenVINO C++ SDK (populated by ./scripts/fetch-openvino.sh)
+set(_default_ov_dir "${CMAKE_SOURCE_DIR}/third_party/openvino")
+if(DEFINED ENV{OPENVINO_DIR} AND NOT "$ENV{OPENVINO_DIR}" STREQUAL "")
+    set(_default_ov_dir "$ENV{OPENVINO_DIR}")
+endif()
+set(OPENVINO_DIR "${_default_ov_dir}"
+    CACHE PATH "Path to downloaded OpenVINO runtime SDK root (containing runtime/include and runtime/lib)")
 
-if(NOT EXISTS "${OPENVINO_SRC_DIR}/src/inference/include/openvino/openvino.hpp")
+set(OPENVINO_SRC_DIR "${CMAKE_SOURCE_DIR}/third_party/openvino_src"
+    CACHE PATH "Fallback path to OpenVINO source tree if OPENVINO_DIR headers are absent")
+
+set(_ov_include_dirs "")
+if(EXISTS "${OPENVINO_DIR}/runtime/include/openvino/openvino.hpp")
+    list(APPEND _ov_include_dirs
+        "${OPENVINO_DIR}/runtime/include"
+        "${CMAKE_SOURCE_DIR}/src"
+    )
+elseif(EXISTS "${OPENVINO_SRC_DIR}/src/inference/include/openvino/openvino.hpp")
+    # Local include/ must appear before OpenVINO's src/core/include so version.hpp shim takes precedence
+    list(APPEND _ov_include_dirs
+        "${CMAKE_SOURCE_DIR}/include"
+        "${OPENVINO_SRC_DIR}/src/inference/include"
+        "${OPENVINO_SRC_DIR}/src/core/include"
+        "${CMAKE_SOURCE_DIR}/src"
+    )
+else()
     message(FATAL_ERROR
-        "OpenVINO headers not found under OPENVINO_SRC_DIR=${OPENVINO_SRC_DIR}. "
-        "Pass -DOPENVINO_SRC_DIR=/path/to/openvino.")
+        "OpenVINO C++ headers not found. Run ./scripts/fetch-openvino.sh "
+        "or pass -DOPENVINO_DIR=/path/to/openvino.")
 endif()
 
-# Discover OpenVINO runtime library directory
+# Discover OpenVINO runtime library directory (zero .venv dependency)
 set(_ov_lib_candidates "")
 if(DEFINED ENV{OPENVINO_LIB_DIR} AND NOT "$ENV{OPENVINO_LIB_DIR}" STREQUAL "")
     list(APPEND _ov_lib_candidates "$ENV{OPENVINO_LIB_DIR}")
 endif()
-file(GLOB _venv_ov_libs "${CMAKE_SOURCE_DIR}/.venv/lib/python*/site-packages/openvino/libs")
-list(APPEND _ov_lib_candidates ${_venv_ov_libs})
 list(APPEND _ov_lib_candidates
+    "${OPENVINO_DIR}/runtime/lib/intel64"
+    "${CMAKE_SOURCE_DIR}/third_party/openvino_libs"
     "/opt/intel/openvino/runtime/lib/intel64"
     "/usr/local/lib"
     "/usr/lib64"
@@ -38,7 +60,7 @@ list(APPEND _ov_lib_candidates
 
 set(_detected_ov_lib_dir "")
 foreach(_cand ${_ov_lib_candidates})
-    if(EXISTS "${_cand}/libopenvino.so.2700" OR EXISTS "${_cand}/libopenvino.so")
+    if(EXISTS "${_cand}/libopenvino.so" OR EXISTS "${_cand}/libopenvino.so.2700")
         set(_detected_ov_lib_dir "${_cand}")
         break()
     endif()
@@ -60,7 +82,7 @@ endif()
 if(NOT OPENVINO_LIBRARY)
     message(FATAL_ERROR
         "Could not find OpenVINO runtime library (libopenvino.so / libopenvino.so.2700). "
-        "Pass -DOPENVINO_LIB_DIR=/path/to/openvino/libs.")
+        "Run ./scripts/fetch-openvino.sh or pass -DOPENVINO_LIB_DIR=/path/to/openvino/libs.")
 endif()
 
 if(NOT OPENVINO_LIB_DIR)
@@ -69,16 +91,24 @@ endif()
 
 find_library(OPENVINO_TBB_LIBRARY
     NAMES tbb libtbb.so.12
-    PATHS "${OPENVINO_LIB_DIR}"
+    PATHS
+        "${OPENVINO_DIR}/runtime/3rdparty/tbb/lib"
+        "${OPENVINO_LIB_DIR}"
+        "${OPENVINO_LIB_DIR}/../3rdparty/tbb/lib"
     NO_DEFAULT_PATH
 )
 
+set(_ov_rpath_dirs "${OPENVINO_LIB_DIR}")
+if(OPENVINO_TBB_LIBRARY)
+    get_filename_component(_ov_tbb_dir "${OPENVINO_TBB_LIBRARY}" DIRECTORY)
+    list(APPEND _ov_rpath_dirs "${_ov_tbb_dir}")
+endif()
+list(REMOVE_DUPLICATES _ov_rpath_dirs)
+
 # Auto-detect libopenvino_tokenizers.so
-file(GLOB _venv_tok_libs
-    "${CMAKE_SOURCE_DIR}/.venv/lib/python*/site-packages/openvino_tokenizers/lib/libopenvino_tokenizers.so")
 set(_tok_candidates
-    ${_venv_tok_libs}
     "${OPENVINO_LIB_DIR}/libopenvino_tokenizers.so"
+    "${OPENVINO_DIR}/runtime/lib/intel64/libopenvino_tokenizers.so"
     "/usr/local/lib/libopenvino_tokenizers.so"
     "/usr/lib64/libopenvino_tokenizers.so"
     "/usr/lib/libopenvino_tokenizers.so"
@@ -129,13 +159,7 @@ add_executable(qwen4-ov-cpp
     src/main.cpp
 )
 
-# Local include/ must appear before OpenVINO's src/core/include so version.hpp shim takes precedence
-target_include_directories(qwen4-ov-cpp PRIVATE
-    "${CMAKE_SOURCE_DIR}/include"
-    "${OPENVINO_SRC_DIR}/src/inference/include"
-    "${OPENVINO_SRC_DIR}/src/core/include"
-    "${CMAKE_SOURCE_DIR}/src"
-)
+target_include_directories(qwen4-ov-cpp PRIVATE ${_ov_include_dirs})
 
 target_compile_options(qwen4-ov-cpp PRIVATE
     -O3
@@ -170,7 +194,7 @@ if(OPENVINO_TBB_LIBRARY)
 endif()
 
 set_target_properties(qwen4-ov-cpp PROPERTIES
-    BUILD_RPATH "${OPENVINO_LIB_DIR}"
-    INSTALL_RPATH "${OPENVINO_LIB_DIR}"
+    BUILD_RPATH "${_ov_rpath_dirs}"
+    INSTALL_RPATH "${_ov_rpath_dirs}"
     BUILD_WITH_INSTALL_RPATH FALSE
 )

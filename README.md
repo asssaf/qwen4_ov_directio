@@ -39,13 +39,16 @@ Qwen4-35B-A3B combines a 35B Mixture-of-Experts (3B active) backbone with a mass
 
 ## Quick Start
 
-### 1. Build `qwen4-ov-cpp`
+### 1. Download Standalone OpenVINO C++ SDK & Build `qwen4-ov-cpp`
+
+No Python virtual environment is required. Fetch the OpenVINO C++ headers, runtime plugins, `libopenvino_tokenizers.so`, and bundled oneTBB into `third_party/openvino/`, then build:
 
 ```bash
+./scripts/fetch-openvino.sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ```
-*(If OpenVINO runtime libraries are not in `.venv` or standard system paths, pass `-DOPENVINO_LIB_DIR=/path/to/openvino/libs`.)*
+*(Pass `--version 2027.0.0.0.dev20261208` or `--platform ubuntu22_x86_64` to `fetch-openvino.sh` if needed, or pass `-DOPENVINO_DIR=/path/to/openvino` / `-DOPENVINO_LIB_DIR=/path/to/libs` to CMake to use a custom SDK path.)*
 
 ### 2. Download the OpenVINO Checkpoint
 
@@ -120,8 +123,9 @@ llm-benchy --base-url http://localhost:8000/v1 --model OpenVINO/Qwen4-35B-A3B-in
 
 ## Files
 
+* `scripts/fetch-openvino.sh` — Downloads standalone OpenVINO C++ headers, runtime plugins, `libopenvino_tokenizers.so`, and oneTBB into `third_party/openvino/`.
 * `CMakeLists.txt` — C++17 build configuration with OpenVINO SDK and `FetchContent` (`cpp-httplib`, `nlohmann/json`) setup.
-* `include/openvino/core/version.hpp` — OpenVINO `2027.0.0` version header shim.
+* `include/openvino/core/version.hpp` — Fallback OpenVINO `2027.0.0` version header shim (used only when compiling against raw `third_party/openvino_src` instead of `fetch-openvino.sh`).
 * `src/xml_meta.hpp` / `src/xml_meta.cpp` — XML byte-offset parser and automatic n-gram IR graph slicer.
 * `src/ngram_direct_io.hpp` / `src/ngram_direct_io.cpp` — OpenMP `O_DIRECT` NVMe reader, 2M-slot bounded cache, and F16C/AVX2 dequantizer.
 * `src/chat_template.hpp` / `src/chat_template.cpp` — Qwen4 ChatML formatter and streaming/batch XML `<function=...>` tool-call parser.
