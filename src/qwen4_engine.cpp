@@ -6,11 +6,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -497,6 +501,48 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
                   << ", hc_dim=" << mtp_info.hc_hidden_dim
                   << ", fused_lm_head=" << (mtp_info.fused_lm_head ? "yes" : "no") << ")."
                   << std::endl;
+
+        {
+            std::unordered_map<std::string, ov::op::util::VariableInfo> var_info_map;
+            for (const auto& v : llm_model->get_variables()) {
+                if (v) {
+                    const auto info = v->get_info();
+                    var_info_map.emplace(info.variable_id, info);
+                }
+            }
+            struct StateGroupSummary {
+                size_t count = 0;
+                std::vector<std::string> samples;
+            };
+            std::map<std::string, StateGroupSummary> groups;
+            for (const auto& m : llm_state_meta_) {
+                std::ostringstream key;
+                key << "kind=" << (m.is_kv_cache ? "KV" : "GDN");
+                auto it = var_info_map.find(m.name);
+                if (it != var_info_map.end()) {
+                    key << " type=" << it->second.data_type.to_string()
+                        << " shape=" << it->second.data_shape;
+                } else {
+                    key << " type=? shape=?";
+                }
+                auto& g = groups[key.str()];
+                ++g.count;
+                if (g.samples.size() < 2) {
+                    g.samples.push_back(m.name);
+                }
+            }
+            for (const auto& kv : groups) {
+                std::cout << "[Init] MTP state group: " << kv.first
+                          << " count=" << kv.second.count << " sample=\"";
+                for (size_t s = 0; s < kv.second.samples.size(); ++s) {
+                    if (s > 0) {
+                        std::cout << ", ";
+                    }
+                    std::cout << kv.second.samples[s];
+                }
+                std::cout << "\"" << std::endl;
+            }
+        }
     }
 
     // 5. Allocate persistent zero-copy decode & verify tensors & bind CPU inputs once
@@ -883,9 +929,10 @@ void Qwen4Engine::run_mtp_step(const ov::Tensor& hc_hidden,
     mtp_req_.infer();
 }
 
-void Qwen4Engine::snapshot_gdn_states() {
+size_t Qwen4Engine::snapshot_gdn_states() {
     auto states = llm_req_.query_state();
     const size_t count = std::min(states.size(), llm_state_meta_.size());
+    size_t total_bytes = 0;
     for (size_t i = 0; i < count; ++i) {
         if (llm_state_meta_[i].is_kv_cache) {
             continue;
@@ -897,10 +944,13 @@ void Qwen4Engine::snapshot_gdn_states() {
             gdn_snap_bufs_[i].get_shape() != sh) {
             gdn_snap_bufs_[i] = ov::Tensor(etype, sh);
         }
-        if (src.get_byte_size() > 0) {
+        const size_t bytes = src.get_byte_size();
+        if (bytes > 0) {
             src.copy_to(gdn_snap_bufs_[i]);
+            total_bytes += bytes;
         }
     }
+    return total_bytes;
 }
 
 void Qwen4Engine::rollback_llm_states(size_t target_len) {
@@ -1148,11 +1198,27 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     bool has_draft = false;
     std::vector<float> draft_probs;
 
+    auto elapsed_ms = [](const std::chrono::steady_clock::time_point& a,
+                         const std::chrono::steady_clock::time_point& b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    double mtp_prefill_ms = 0.0;
+    double mtp_snap_ms = 0.0;
+    double mtp_llm2_ms = 0.0;
+    double mtp_draft_ms = 0.0;
+    double mtp_rb_ms = 0.0;
+    double mtp_llm_rec_ms = 0.0;
+    size_t mtp_snap_bytes_last = 0;
+    size_t mtp_draft_calls = 0;
+    size_t mtp_llm_rec_calls = 0;
+
     if (req_use_mtp) {
         ov::Tensor hc_tail = llm_req_.get_tensor(llm_hc_hidden_name_);
         const size_t tail_len = hc_tail.get_shape()[1];
         ov::Tensor prev_last_hc = last_hc_hidden;
-        last_hc_hidden = extract_hc_slice(hc_tail, tail_len - 1, 1);
+        if (config_.enable_prefix_cache) {
+            last_hc_hidden = extract_hc_slice(hc_tail, tail_len - 1, 1);
+        }
 
         if ((req.ignore_eos || stop_token_ids_.count(next_tok) == 0) && req.max_tokens > 1) {
             std::vector<int64_t> shifted;
@@ -1178,6 +1244,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             }
 
             if (!shifted.empty()) {
+                const auto tm0 = std::chrono::steady_clock::now();
                 run_mtp_step(hc_in, shifted.data(), shifted.size(), mtp_start_pos, prompt_len);
                 mtp_state_len = prompt_len;
                 draft_tok = sample_logits_tensor(
@@ -1186,6 +1253,8 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                     req.temperature,
                     req.top_p,
                     (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+                const auto tm1 = std::chrono::steady_clock::now();
+                mtp_prefill_ms += elapsed_ms(tm0, tm1);
                 has_draft = true;
             }
         }
@@ -1276,18 +1345,52 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     bool done = emit_token(next_tok);
     ov::Tensor pending_accept_hc0;
 
+    auto finish_pair_draft = [&](const ov::Tensor& hc_pair,
+                                 size_t cur_pos,
+                                 int64_t tok0,
+                                 int64_t tok1) {
+        if (!done) {
+            const int64_t mtp_ids[2] = {tok0, tok1};
+            const auto td0 = std::chrono::steady_clock::now();
+            run_mtp_step(hc_pair, mtp_ids, 2, cur_pos, cur_pos + 2);
+            mtp_state_len = cur_pos + 2;
+            draft_tok = sample_logits_tensor(
+                mtp_req_.get_tensor(mtp_out_logits_name_),
+                0,
+                req.temperature,
+                req.top_p,
+                (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+            const auto td1 = std::chrono::steady_clock::now();
+            mtp_draft_ms += elapsed_ms(td0, td1);
+            ++mtp_draft_calls;
+            has_draft = true;
+            next_tok = tok1;
+        } else {
+            if (config_.enable_prefix_cache) {
+                pending_accept_hc0 = extract_hc_slice(hc_pair, 0, 1);
+            }
+            has_draft = false;
+        }
+    };
+
     while (!done && static_cast<int>(generated_ids.size()) < req.max_tokens) {
         const bool can_spec =
             req_use_mtp && has_draft && (req.ignore_eos || stop_token_ids_.count(draft_tok) == 0);
 
         if (can_spec) {
             const size_t cur_pos = state_token_count;
-            snapshot_gdn_states();
+            const auto ts0 = std::chrono::steady_clock::now();
+            mtp_snap_bytes_last = snapshot_gdn_states();
+            const auto ts1 = std::chrono::steady_clock::now();
+            mtp_snap_ms += elapsed_ms(ts0, ts1);
             std::vector<int64_t> hist_snap = ngram_hist;
 
+            const auto tl2_0 = std::chrono::steady_clock::now();
             EmbedOutputs ver_embeds = run_embed_verify_pair(next_tok, draft_tok, ngram_hist);
             const int64_t pair_ids[2] = {next_tok, draft_tok};
             run_llm_step(pair_ids, 2, cur_pos, cur_pos + 2, ver_embeds);
+            const auto tl2_1 = std::chrono::steady_clock::now();
+            mtp_llm2_ms += elapsed_ms(tl2_0, tl2_1);
             state_token_count = cur_pos + 2;
 
             ov::Tensor logits_pair = llm_req_.get_tensor(llm_logits_name_);
@@ -1304,55 +1407,61 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                 const int64_t bonus_tok =
                     sample_logits_tensor(logits_pair, 1, req.temperature, req.top_p);
                 ov::Tensor hc_pair = llm_req_.get_tensor(llm_hc_hidden_name_);
-                last_hc_hidden = extract_hc_slice(hc_pair, 1, 1);
+                if (config_.enable_prefix_cache) {
+                    last_hc_hidden = extract_hc_slice(hc_pair, 1, 1);
+                }
 
                 done = emit_token(verified_tok);
                 if (!done) {
                     done = emit_token(bonus_tok);
                 }
-
-                if (!done) {
-                    const int64_t mtp_ids[2] = {verified_tok, bonus_tok};
-                    run_mtp_step(hc_pair, mtp_ids, 2, cur_pos, cur_pos + 2);
-                    mtp_state_len = cur_pos + 2;
-                    draft_tok = sample_logits_tensor(
-                        mtp_req_.get_tensor(mtp_out_logits_name_),
-                        0,
-                        req.temperature,
-                        req.top_p,
-                        (req.temperature > 1e-5f) ? &draft_probs : nullptr);
-                    has_draft = true;
-                    next_tok = bonus_tok;
-                } else {
-                    pending_accept_hc0 = extract_hc_slice(hc_pair, 0, 1);
-                    has_draft = false;
-                }
+                finish_pair_draft(hc_pair, cur_pos, verified_tok, bonus_tok);
             } else {
-                rollback_llm_states(cur_pos);
-                ngram_hist = std::move(hist_snap);
-                state_token_count = cur_pos;
-
-                EmbedOutputs dec_embeds = run_embed_decode_step(next_tok, ngram_hist);
-                run_llm_step(&next_tok, 1, cur_pos, cur_pos + 1, dec_embeds);
-                state_token_count = cur_pos + 1;
-
-                ov::Tensor hc_1 = llm_req_.get_tensor(llm_hc_hidden_name_);
-                last_hc_hidden = extract_hc_slice(hc_1, 0, 1);
-
                 done = emit_token(verified_tok);
-                if (!done) {
-                    run_mtp_step(hc_1, &verified_tok, 1, cur_pos, cur_pos + 1);
-                    mtp_state_len = cur_pos + 1;
-                    draft_tok = sample_logits_tensor(
-                        mtp_req_.get_tensor(mtp_out_logits_name_),
-                        0,
-                        req.temperature,
-                        req.top_p,
-                        (req.temperature > 1e-5f) ? &draft_probs : nullptr);
-                    has_draft = true;
-                    next_tok = verified_tok;
-                } else {
+                if (done) {
+                    if (!aborted && config_.enable_prefix_cache &&
+                        cur_pos >= prefix_cache_.min_prefix_tokens() &&
+                        cur_pos > cached_len &&
+                        cur_pos != tier1_end) {
+                        const auto tr0 = std::chrono::steady_clock::now();
+                        rollback_llm_states(cur_pos);
+                        const auto tr1 = std::chrono::steady_clock::now();
+                        mtp_rb_ms += elapsed_ms(tr0, tr1);
+                        ngram_hist = std::move(hist_snap);
+                        state_token_count = cur_pos;
+                    } else {
+                        // Do not capture unrolled-back speculative state in Tier 2
+                        state_token_count = 0;
+                    }
                     has_draft = false;
+                } else {
+                    const auto tr0 = std::chrono::steady_clock::now();
+                    rollback_llm_states(cur_pos);
+                    const auto tr1 = std::chrono::steady_clock::now();
+                    mtp_rb_ms += elapsed_ms(tr0, tr1);
+                    ngram_hist = std::move(hist_snap);
+                    state_token_count = cur_pos;
+
+                    const auto tlr0 = std::chrono::steady_clock::now();
+                    EmbedOutputs rec_embeds =
+                        run_embed_verify_pair(next_tok, verified_tok, ngram_hist);
+                    const int64_t rec_ids[2] = {next_tok, verified_tok};
+                    run_llm_step(rec_ids, 2, cur_pos, cur_pos + 2, rec_embeds);
+                    const auto tlr1 = std::chrono::steady_clock::now();
+                    mtp_llm_rec_ms += elapsed_ms(tlr0, tlr1);
+                    ++mtp_llm_rec_calls;
+                    state_token_count = cur_pos + 2;
+
+                    ov::Tensor rec_logits = llm_req_.get_tensor(llm_logits_name_);
+                    const int64_t bonus_tok =
+                        sample_logits_tensor(rec_logits, 1, req.temperature, req.top_p);
+                    ov::Tensor hc_pair = llm_req_.get_tensor(llm_hc_hidden_name_);
+                    if (config_.enable_prefix_cache) {
+                        last_hc_hidden = extract_hc_slice(hc_pair, 1, 1);
+                    }
+
+                    done = emit_token(bonus_tok);
+                    finish_pair_draft(hc_pair, cur_pos, verified_tok, bonus_tok);
                 }
             }
         } else {
@@ -1367,13 +1476,16 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             ov::Tensor hc_1;
             if (req_use_mtp) {
                 hc_1 = llm_req_.get_tensor(llm_hc_hidden_name_);
-                last_hc_hidden = extract_hc_slice(hc_1, 0, 1);
+                if (config_.enable_prefix_cache) {
+                    last_hc_hidden = extract_hc_slice(hc_1, 0, 1);
+                }
             }
 
             done = emit_token(sampled);
             next_tok = sampled;
 
             if (!done && req_use_mtp) {
+                const auto td0 = std::chrono::steady_clock::now();
                 run_mtp_step(hc_1, &next_tok, 1, cur_pos, cur_pos + 1);
                 mtp_state_len = cur_pos + 1;
                 draft_tok = sample_logits_tensor(
@@ -1382,6 +1494,9 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                     req.temperature,
                     req.top_p,
                     (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+                const auto td1 = std::chrono::steady_clock::now();
+                mtp_draft_ms += elapsed_ms(td0, td1);
+                ++mtp_draft_calls;
                 has_draft = true;
             } else {
                 has_draft = false;
@@ -1480,6 +1595,31 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
               << " | ngram(hit=" << reader_->hits() << ", miss=" << reader_->misses() << ")"
               << " | pcache=" << (prefix_cache_.current_bytes() / (1024.0 * 1024.0)) << " MiB"
               << " (" << prefix_cache_.size() << " entries)" << std::endl;
+
+    if (result.mtp_total > 0) {
+        const size_t rej_count = result.mtp_total - result.mtp_accepted;
+        const double avg_snap = mtp_snap_ms / static_cast<double>(result.mtp_total);
+        const double snap_mib = static_cast<double>(mtp_snap_bytes_last) / (1024.0 * 1024.0);
+        const double avg_llm2 = mtp_llm2_ms / static_cast<double>(result.mtp_total);
+        const double avg_mtp =
+            (mtp_draft_calls > 0) ? (mtp_draft_ms / static_cast<double>(mtp_draft_calls)) : 0.0;
+        const double avg_rb =
+            (rej_count > 0) ? (mtp_rb_ms / static_cast<double>(rej_count)) : 0.0;
+        const double avg_llm_rec =
+            (mtp_llm_rec_calls > 0) ? (mtp_llm_rec_ms / static_cast<double>(mtp_llm_rec_calls)) : 0.0;
+        const std::ios_base::fmtflags old_flags = std::cout.flags();
+        const std::streamsize old_prec = std::cout.precision();
+        std::cout << std::fixed << std::setprecision(1)
+                  << "[MTP-Prof] prefill=" << mtp_prefill_ms << "ms"
+                  << " | snap=" << mtp_snap_ms << "ms (" << avg_snap << "ms/step, " << snap_mib << "MiB)"
+                  << " | llm2=" << mtp_llm2_ms << "ms (" << avg_llm2 << "ms/step)"
+                  << " | mtp=" << mtp_draft_ms << "ms (" << avg_mtp << "ms/step)"
+                  << " | rb=" << mtp_rb_ms << "ms (" << avg_rb << "ms/rej)"
+                  << " | llm2_rec=" << mtp_llm_rec_ms << "ms (" << avg_llm_rec << "ms/rej)"
+                  << std::endl;
+        std::cout.flags(old_flags);
+        std::cout.precision(old_prec);
+    }
 
     return result;
 }

@@ -166,7 +166,7 @@ private:
                       size_t start_pos,
                       size_t total_mask_len);
 
-    void snapshot_gdn_states();
+    size_t snapshot_gdn_states();
     void rollback_llm_states(size_t target_len);
 
     int64_t sample_logits_tensor(const ov::Tensor& logits_tensor,
