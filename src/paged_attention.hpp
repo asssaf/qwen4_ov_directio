@@ -21,6 +21,7 @@ class PagedBlockManager {
 public:
     static constexpr size_t DEFAULT_BLOCK_SIZE = 16;
     static constexpr size_t DEFAULT_NUM_GQA_BLOCKS = 512;
+    static constexpr size_t DEFAULT_MAX_GQA_BLOCKS = 8192;
     static constexpr size_t DEFAULT_NUM_LA_SLOTS = 8;
     static constexpr int32_t ZERO_LA_SLOT = 0;
 
@@ -46,6 +47,9 @@ public:
 
     /** Ensures enough GQA blocks are allocated for target_total_tokens. Returns false if OOM. */
     bool ensure_gqa_blocks_for(size_t target_total_tokens);
+
+    /** Expands GQA block pool capacity to new_num_gqa_blocks while preserving active and pinned blocks. */
+    void grow_gqa_blocks(size_t new_num_gqa_blocks);
 
     /** Records committed token count without freeing blocks. */
     void commit_gqa_len(size_t new_past_len);
@@ -134,6 +138,14 @@ public:
               size_t num_la_slots);
 
     /**
+     * Reallocates all GQA pool tensors to new_num_gqa_blocks, optionally preserving
+     * existing blocks, and rebinds them onto req.
+     */
+    void grow_gqa_pools(ov::InferRequest& req,
+                        size_t new_num_gqa_blocks,
+                        bool preserve_existing);
+
+    /**
      * Writes per-step scalar/1D GQA and Linear-Attention metadata tensors onto req
      * for a single sequence batch.
      */
@@ -164,6 +176,7 @@ public:
     bool has_la_inputs() const { return has_la_inputs_; }
     size_t gqa_pool_count() const { return gqa_pool_count_; }
     size_t la_pool_count() const { return la_pool_count_; }
+    size_t num_gqa_blocks() const { return num_gqa_blocks_; }
     size_t gqa_pool_bytes() const { return gqa_pool_bytes_; }
     size_t la_pool_bytes() const { return la_pool_bytes_; }
     size_t bytes_per_gqa_block() const {
@@ -205,6 +218,7 @@ private:
     std::optional<size_t> la_cache_interval_port_;
 
     std::vector<PoolBinding> pools_;
+    ov::RemoteContext remote_ctx_;
     size_t num_gqa_blocks_ = PagedBlockManager::DEFAULT_NUM_GQA_BLOCKS;
     size_t num_la_slots_ = PagedBlockManager::DEFAULT_NUM_LA_SLOTS;
     size_t gqa_pool_count_ = 0;

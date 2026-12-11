@@ -100,7 +100,8 @@ void print_usage(const char* prog) {
               << "  --no-mtp                 Disable Multi-Token Prediction speculative decoding (env: ENABLE_MTP=0)\n"
               << "  --paged-attention        Enable hybrid SDPAToPagedAttention + u8 KV cache (env: ENABLE_PAGED_ATTENTION=1)\n"
               << "  --no-paged-attention     Disable PagedAttention and use stateful VariableState path (env: ENABLE_PAGED_ATTENTION=0)\n"
-              << "  --pa-gqa-blocks N        GQA KV block pool size (16 tok/block, env: PA_NUM_GQA_BLOCKS, default: 512)\n"
+              << "  --pa-gqa-blocks N        Initial GQA KV block pool size (16 tok/block, env: PA_NUM_GQA_BLOCKS, default: 512)\n"
+              << "  --pa-max-gqa-blocks N    Max GQA KV block pool size for auto-growth (16 tok/block, env: PA_MAX_GQA_BLOCKS, default: 8192)\n"
               << "  --pa-la-slots N          Linear-Attention state slot ring size (env: PA_NUM_LA_SLOTS, default: 8)\n"
               << "  --host ADDR              HTTP bind address (env: HOST, default: 0.0.0.0)\n"
               << "  --port PORT              HTTP bind port (env: PORT, default: 8000)\n"
@@ -130,6 +131,8 @@ int main(int argc, char** argv) {
     cfg.enable_paged_attention = env_bool("ENABLE_PAGED_ATTENTION", true);
     cfg.pa_num_gqa_blocks = static_cast<size_t>(std::max(
         1, env_int("PA_NUM_GQA_BLOCKS", static_cast<int>(PagedBlockManager::DEFAULT_NUM_GQA_BLOCKS))));
+    cfg.pa_max_gqa_blocks = static_cast<size_t>(std::max(
+        1, env_int("PA_MAX_GQA_BLOCKS", static_cast<int>(PagedBlockManager::DEFAULT_MAX_GQA_BLOCKS))));
     cfg.pa_num_la_slots = static_cast<size_t>(std::max(
         4, env_int("PA_NUM_LA_SLOTS", static_cast<int>(PagedBlockManager::DEFAULT_NUM_LA_SLOTS))));
     cfg.enable_prefix_cache = env_bool("ENABLE_PREFIX_CACHE", true);
@@ -172,6 +175,8 @@ int main(int argc, char** argv) {
             cfg.enable_paged_attention = false;
         } else if (arg == "--pa-gqa-blocks" && i + 1 < argc) {
             cfg.pa_num_gqa_blocks = static_cast<size_t>(std::max(1, std::stoi(argv[++i])));
+        } else if (arg == "--pa-max-gqa-blocks" && i + 1 < argc) {
+            cfg.pa_max_gqa_blocks = static_cast<size_t>(std::max(1, std::stoi(argv[++i])));
         } else if (arg == "--pa-la-slots" && i + 1 < argc) {
             cfg.pa_num_la_slots = static_cast<size_t>(std::max(4, std::stoi(argv[++i])));
         } else if (arg == "--host" && i + 1 < argc) {
@@ -208,6 +213,8 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+
+    cfg.pa_max_gqa_blocks = std::max(cfg.pa_num_gqa_blocks, cfg.pa_max_gqa_blocks);
 
     if (run_chat_test) {
         return qwen4::run_chat_template_self_test() ? 0 : 1;
@@ -285,6 +292,9 @@ int main(int argc, char** argv) {
             {"model_id", engine->config().model_id},
             {"mtp_enabled", engine->mtp_enabled()},
             {"paged_attention_enabled", engine->paged_attention_enabled()},
+            {"pa_gqa_blocks", engine->pa_gqa_blocks()},
+            {"pa_max_gqa_blocks", engine->pa_max_gqa_blocks()},
+            {"pa_max_context_tokens", engine->pa_max_context_tokens()},
             {"mtp_accepted", engine->mtp_accepted_total()},
             {"mtp_drafted", engine->mtp_drafted_total()},
             {"prefix_cache_enabled", engine->config().enable_prefix_cache},

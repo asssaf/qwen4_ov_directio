@@ -201,16 +201,34 @@ void PagedBlockManager::restore_prefix(const std::vector<int32_t>& blocks,
 bool PagedBlockManager::ensure_gqa_blocks_for(size_t target_total_tokens) {
     const size_t needed =
         target_total_tokens == 0 ? 0 : (target_total_tokens + block_size_ - 1) / block_size_;
-    while (active_gqa_blocks_.size() < needed) {
-        if (free_gqa_blocks_.empty()) {
-            return false;
-        }
+    if (active_gqa_blocks_.size() >= needed) {
+        return true;
+    }
+    const size_t to_alloc = needed - active_gqa_blocks_.size();
+    if (free_gqa_blocks_.size() < to_alloc) {
+        return false;
+    }
+    for (size_t i = 0; i < to_alloc; ++i) {
         const int32_t b = free_gqa_blocks_.back();
         free_gqa_blocks_.pop_back();
         gqa_in_active_[static_cast<size_t>(b)] = 1;
         active_gqa_blocks_.push_back(b);
     }
     return true;
+}
+
+void PagedBlockManager::grow_gqa_blocks(size_t new_num_gqa_blocks) {
+    if (new_num_gqa_blocks <= num_gqa_blocks_) {
+        return;
+    }
+    const size_t old_num = num_gqa_blocks_;
+    num_gqa_blocks_ = new_num_gqa_blocks;
+    gqa_pin_counts_.resize(new_num_gqa_blocks, 0);
+    gqa_in_active_.resize(new_num_gqa_blocks, 0);
+    free_gqa_blocks_.reserve(free_gqa_blocks_.size() + (new_num_gqa_blocks - old_num));
+    for (size_t i = new_num_gqa_blocks; i > old_num; --i) {
+        free_gqa_blocks_.push_back(static_cast<int32_t>(i - 1));
+    }
 }
 
 void PagedBlockManager::commit_gqa_len(size_t new_past_len) {
@@ -430,9 +448,9 @@ void PagedAttentionRuntime::init(ov::CompiledModel& compiled,
     gqa_pool_bytes_ = 0;
     la_pool_bytes_ = 0;
 
-    ov::RemoteContext remote_ctx;
+    remote_ctx_ = ov::RemoteContext();
     if (use_remote_tensors_) {
-        remote_ctx = compiled.get_context();
+        remote_ctx_ = compiled.get_context();
     }
 
     const auto& inputs = compiled.inputs();
@@ -510,7 +528,7 @@ void PagedAttentionRuntime::init(ov::CompiledModel& compiled,
             binding.element_type = et;
             binding.shape = concrete;
             if (use_remote_tensors_) {
-                binding.tensor = remote_ctx.create_tensor(et, concrete);
+                binding.tensor = remote_ctx_.create_tensor(et, concrete);
             } else {
                 binding.tensor = ov::Tensor(et, concrete);
             }
@@ -544,6 +562,102 @@ void PagedAttentionRuntime::init(ov::CompiledModel& compiled,
                      la_cache_interval_port_.has_value();
 
     initialized_ = true;
+}
+
+void PagedAttentionRuntime::grow_gqa_pools(ov::InferRequest& req,
+                                           size_t new_num_gqa_blocks,
+                                           bool preserve_existing) {
+    if (!initialized_) {
+        throw std::runtime_error("PagedAttentionRuntime::grow_gqa_pools: not initialized");
+    }
+    if (new_num_gqa_blocks <= num_gqa_blocks_) {
+        return;
+    }
+
+    const size_t old_num = num_gqa_blocks_;
+
+    auto reallocate_gqa_pool = [&](PoolBinding& binding, size_t target_blocks, bool preserve) {
+        ov::Shape new_shape = binding.shape;
+        new_shape[0] = target_blocks;
+        const size_t old_blocks = binding.shape[0];
+        const size_t copy_blocks = std::min(old_blocks, target_blocks);
+
+        if (!use_remote_tensors_) {
+            ov::Tensor new_tensor(binding.element_type, new_shape);
+            if (preserve && copy_blocks > 0 && binding.tensor.get_byte_size() > 0 &&
+                old_blocks > 0) {
+                const size_t bytes_per_block = binding.tensor.get_byte_size() / old_blocks;
+                std::memcpy(new_tensor.data(), binding.tensor.data(),
+                            bytes_per_block * copy_blocks);
+            }
+            req.set_input_tensor(binding.port_index, new_tensor);
+            binding.tensor = std::move(new_tensor);
+            binding.shape = std::move(new_shape);
+            return;
+        }
+
+        if (!preserve || copy_blocks == 0 || binding.tensor.get_byte_size() == 0) {
+            ov::RemoteTensor new_remote =
+                remote_ctx_.create_tensor(binding.element_type, new_shape);
+            req.set_input_tensor(binding.port_index, new_remote);
+            binding.tensor = std::move(new_remote);
+            binding.shape = std::move(new_shape);
+        } else if (target_blocks > old_blocks) {
+            ov::Tensor host_new(binding.element_type, new_shape);
+            ov::Tensor host_old_view(binding.element_type, binding.shape, host_new.data());
+            binding.tensor.as<ov::RemoteTensor>().copy_to(host_old_view);
+            ov::RemoteTensor new_remote =
+                remote_ctx_.create_tensor(binding.element_type, new_shape);
+            new_remote.copy_from(host_new);
+            req.set_input_tensor(binding.port_index, new_remote);
+            binding.tensor = std::move(new_remote);
+            binding.shape = std::move(new_shape);
+        } else {
+            ov::Tensor host_old(binding.element_type, binding.shape);
+            binding.tensor.as<ov::RemoteTensor>().copy_to(host_old);
+            ov::Tensor host_new_view(binding.element_type, new_shape, host_old.data());
+            ov::RemoteTensor new_remote =
+                remote_ctx_.create_tensor(binding.element_type, new_shape);
+            new_remote.copy_from(host_new_view);
+            req.set_input_tensor(binding.port_index, new_remote);
+            binding.tensor = std::move(new_remote);
+            binding.shape = std::move(new_shape);
+        }
+    };
+
+    std::vector<size_t> migrated;
+    migrated.reserve(gqa_pool_count_);
+    try {
+        for (size_t idx = 0; idx < pools_.size(); ++idx) {
+            if (pools_[idx].is_la_pool) {
+                continue;
+            }
+            reallocate_gqa_pool(pools_[idx], new_num_gqa_blocks, preserve_existing);
+            migrated.push_back(idx);
+        }
+    } catch (...) {
+        for (size_t idx : migrated) {
+            try {
+                reallocate_gqa_pool(pools_[idx], old_num, preserve_existing);
+            } catch (...) {
+            }
+        }
+        gqa_pool_bytes_ = 0;
+        for (const auto& b : pools_) {
+            if (!b.is_la_pool) {
+                gqa_pool_bytes_ += b.tensor.get_byte_size();
+            }
+        }
+        throw;
+    }
+
+    num_gqa_blocks_ = new_num_gqa_blocks;
+    gqa_pool_bytes_ = 0;
+    for (const auto& b : pools_) {
+        if (!b.is_la_pool) {
+            gqa_pool_bytes_ += b.tensor.get_byte_size();
+        }
+    }
 }
 
 void PagedAttentionRuntime::bind_step_metadata(ov::InferRequest& req,
@@ -1319,6 +1433,158 @@ int run_paged_attention_self_test() {
             }
             if (!check(max_diff < 1e-5f,
                        "PagedAttention prefix cache restore + delta matches baseline logits")) {
+                return 1;
+            }
+        }
+
+        // 6. Atomic OOM, grow_gqa_blocks, and dynamic CPU pool growth parity tests
+        {
+            PagedBlockManager mgr(/*num_gqa_blocks=*/2, /*num_la_slots=*/8, /*block_size=*/16);
+            if (!check(mgr.ensure_gqa_blocks_for(16) && mgr.active_gqa_blocks().size() == 1,
+                       "alloc 1 block before atomic OOM check")) {
+                return 1;
+            }
+            mgr.pin_gqa_blocks(mgr.active_gqa_blocks());
+            const bool oom_ok = !mgr.ensure_gqa_blocks_for(48) &&
+                                mgr.active_gqa_blocks().size() == 1 &&
+                                mgr.free_gqa_block_count() == 1;
+            if (!check(oom_ok, "ensure_gqa_blocks_for is atomic on OOM")) {
+                return 1;
+            }
+            mgr.grow_gqa_blocks(4);
+            if (!check(mgr.num_gqa_blocks() == 4 && mgr.free_gqa_block_count() == 3 &&
+                           mgr.pinned_gqa_block_count() == 1 &&
+                           mgr.ensure_gqa_blocks_for(48) && mgr.active_gqa_blocks().size() == 3,
+                       "grow_gqa_blocks expands capacity and preserves active/pinned blocks")) {
+                return 1;
+            }
+        }
+
+        {
+            const size_t bsz = rt.block_size();
+            std::vector<int64_t> full_prompt(2 * bsz + 5);
+            for (size_t i = 0; i < full_prompt.size(); ++i) {
+                full_prompt[i] = static_cast<int64_t>(1 + ((i * 7 + 3) % 50));
+            }
+
+            auto bind_pos_for = [](ov::InferRequest& target_req,
+                                   const PagedAttentionRuntime& target_rt,
+                                   size_t start_pos,
+                                   size_t seq_len) {
+                if (!target_rt.has_pos_ids()) {
+                    return;
+                }
+                const ov::Shape pos_shape =
+                    (target_rt.pos_ids_rank() >= 2)
+                        ? ov::Shape{target_rt.pos_ids_first_dim(), seq_len}
+                        : ov::Shape{seq_len};
+                ov::Tensor pos(ov::element::i64, pos_shape);
+                int64_t* p = pos.data<int64_t>();
+                const size_t planes = (pos_shape.size() >= 2) ? pos_shape[0] : 1;
+                for (size_t pl = 0; pl < planes; ++pl) {
+                    for (size_t i = 0; i < seq_len; ++i) {
+                        p[pl * seq_len + i] = static_cast<int64_t>(start_pos + i);
+                    }
+                }
+                target_req.set_input_tensor(target_rt.pos_ids_port(), pos);
+            };
+
+            auto run_seq_on = [&](ov::InferRequest& target_req,
+                                  const PagedAttentionRuntime& target_rt,
+                                  PagedBlockManager& target_pm,
+                                  const std::vector<int64_t>& ids_vec,
+                                  size_t past_len) {
+                const size_t n = ids_vec.size();
+                if (!target_pm.ensure_gqa_blocks_for(past_len + n)) {
+                    throw std::runtime_error("CPU dynamic growth test OOM");
+                }
+                ov::Tensor ids(ov::element::i64, {n});
+                std::memcpy(ids.data<int64_t>(), ids_vec.data(), n * sizeof(int64_t));
+                target_req.set_input_tensor(target_rt.input_ids_port(), ids);
+                bind_pos_for(target_req, target_rt, past_len, n);
+                target_rt.bind_step_metadata(
+                    target_req, n, past_len, target_pm.active_gqa_blocks(), nullptr);
+                target_req.infer();
+                target_pm.commit_gqa_len(past_len + n);
+                auto l = target_req.get_output_tensor(0);
+                std::vector<float> last_logits(64);
+                const float* ptr = l.data<const float>() + (n - 1) * 64;
+                std::memcpy(last_logits.data(), ptr, 64 * sizeof(float));
+                return last_logits;
+            };
+
+            PagedBlockManager pm_base(16, 8, bsz);
+            std::vector<float> baseline_logits = run_seq_on(req, rt, pm_base, full_prompt, 0);
+
+            auto req_grow = compiled.create_infer_request();
+            PagedAttentionRuntime rt_grow;
+            rt_grow.init(compiled, req_grow, "CPU", /*num_gqa_blocks=*/1, /*num_la_slots=*/8);
+            const size_t bpb = rt_grow.bytes_per_gqa_block();
+            rt_grow.grow_gqa_pools(req_grow, 2, /*preserve_existing=*/false);
+            if (!check(rt_grow.num_gqa_blocks() == 2 && rt_grow.bytes_per_gqa_block() == bpb,
+                       "cold grow_gqa_pools expands pool without changing bytes_per_gqa_block")) {
+                return 1;
+            }
+
+            PagedBlockManager pm_grow(2, 8, bsz);
+            PagedPrefixCache pcache_grow;
+            pcache_grow.configure(/*max_cache_mb=*/64, /*min_prefix_tokens=*/bsz, bpb, 1024);
+
+            std::vector<int64_t> part1(full_prompt.begin(),
+                                       full_prompt.begin() + static_cast<std::ptrdiff_t>(bsz));
+            (void)run_seq_on(req_grow, rt_grow, pm_grow, part1, 0);
+            PagedPrefixEntry pe;
+            pe.token_ids = part1;
+            pe.gqa_blocks = pm_grow.active_gqa_blocks();
+            pe.la_slot = PagedBlockManager::ZERO_LA_SLOT;
+            pe.is_tier1_static = true;
+            if (!check(pcache_grow.insert(std::move(pe), pm_grow),
+                       "insert pinned prefix before dynamic growth")) {
+                return 1;
+            }
+
+            std::vector<int64_t> part2(full_prompt.begin() + static_cast<std::ptrdiff_t>(bsz),
+                                       full_prompt.begin() + static_cast<std::ptrdiff_t>(2 * bsz));
+            (void)run_seq_on(req_grow, rt_grow, pm_grow, part2, bsz);
+            if (!check(!pm_grow.ensure_gqa_blocks_for(2 * bsz + 5),
+                       "2-block pool saturates at 2 * bsz tokens before growth")) {
+                return 1;
+            }
+
+            rt_grow.grow_gqa_pools(req_grow, 4, /*preserve_existing=*/true);
+            pm_grow.grow_gqa_blocks(4);
+
+            std::vector<int64_t> part3(
+                full_prompt.begin() + static_cast<std::ptrdiff_t>(2 * bsz), full_prompt.end());
+            std::vector<float> grown_logits =
+                run_seq_on(req_grow, rt_grow, pm_grow, part3, 2 * bsz);
+            float max_diff_live = 0.0f;
+            for (size_t k = 0; k < 64; ++k) {
+                max_diff_live =
+                    std::max(max_diff_live, std::fabs(baseline_logits[k] - grown_logits[k]));
+            }
+            if (!check(max_diff_live < 1e-5f,
+                       "live mid-sequence grow_gqa_pools matches baseline logits")) {
+                return 1;
+            }
+
+            const PagedPrefixEntry* hit = pcache_grow.find_longest_match(full_prompt);
+            if (!check(hit != nullptr && hit->token_ids.size() == bsz,
+                       "pinned prefix survives dynamic GQA pool growth")) {
+                return 1;
+            }
+            pm_grow.restore_prefix(hit->gqa_blocks, hit->token_ids.size(), hit->la_slot);
+            std::vector<int64_t> tail(full_prompt.begin() + static_cast<std::ptrdiff_t>(bsz),
+                                      full_prompt.end());
+            std::vector<float> restored_logits =
+                run_seq_on(req_grow, rt_grow, pm_grow, tail, bsz);
+            float max_diff_restore = 0.0f;
+            for (size_t k = 0; k < 64; ++k) {
+                max_diff_restore =
+                    std::max(max_diff_restore, std::fabs(baseline_logits[k] - restored_logits[k]));
+            }
+            if (!check(max_diff_restore < 1e-5f,
+                       "post-growth pinned prefix restore + delta matches baseline logits")) {
                 return 1;
             }
         }

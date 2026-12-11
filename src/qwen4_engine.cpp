@@ -563,6 +563,8 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
     llm_req_ = llm_compiled.create_infer_request();
 
     if (use_paged_attention_) {
+        config_.pa_max_gqa_blocks =
+            std::max(config_.pa_num_gqa_blocks, config_.pa_max_gqa_blocks);
         pa_rt_.init(llm_compiled,
                     llm_req_,
                     config_.llm_device,
@@ -584,8 +586,10 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
         const std::streamsize old_prec = std::cout.precision();
         std::cout << std::fixed << std::setprecision(1)
                   << "[Init] PagedAttention ready (gqa_blocks=" << pa_block_mgr_.num_gqa_blocks()
+                  << "/" << config_.pa_max_gqa_blocks
                   << ", block_size=" << pa_block_mgr_.block_size()
-                  << ", max_ctx=" << pa_block_mgr_.max_tokens()
+                  << ", init_ctx=" << pa_block_mgr_.max_tokens()
+                  << ", max_ctx=" << (config_.pa_max_gqa_blocks * pa_block_mgr_.block_size())
                   << ", gqa_pools=" << pa_rt_.gqa_pool_count() << " [" << gqa_mib << " MiB]"
                   << ", la_slots=" << pa_block_mgr_.num_la_slots()
                   << ", la_pools=" << pa_rt_.la_pool_count() << " [" << la_mib << " MiB]"
@@ -1014,18 +1018,84 @@ void Qwen4Engine::run_llm_step(const int64_t* token_ids,
     llm_req_.infer();
 }
 
+void Qwen4Engine::grow_pa_gqa_pool(size_t min_required_blocks) {
+    const size_t cur_blocks = pa_block_mgr_.num_gqa_blocks();
+    const size_t max_blocks = config_.pa_max_gqa_blocks;
+    if (min_required_blocks <= cur_blocks) {
+        return;
+    }
+
+    size_t next_blocks = cur_blocks;
+    while (next_blocks < min_required_blocks && next_blocks < max_blocks) {
+        if (next_blocks > max_blocks / 2) {
+            next_blocks = max_blocks;
+        } else {
+            next_blocks *= 2;
+        }
+    }
+    if (next_blocks < min_required_blocks) {
+        next_blocks = std::min(min_required_blocks, max_blocks);
+    }
+
+    const bool preserve =
+        !pa_block_mgr_.active_gqa_blocks().empty() || pa_block_mgr_.pinned_gqa_block_count() > 0;
+    pa_rt_.grow_gqa_pools(llm_req_, next_blocks, preserve);
+    pa_block_mgr_.grow_gqa_blocks(next_blocks);
+
+    const double gqa_mib =
+        static_cast<double>(pa_rt_.gqa_pool_bytes()) / (1024.0 * 1024.0);
+    const std::ios_base::fmtflags old_flags = std::cout.flags();
+    const std::streamsize old_prec = std::cout.precision();
+    std::cout << std::fixed << std::setprecision(1)
+              << "[PagedAttention] Grew GQA block pool: " << cur_blocks
+              << " -> " << next_blocks << " blocks (max_ctx="
+              << (next_blocks * pa_block_mgr_.block_size())
+              << ", gqa_pools=" << gqa_mib << " MiB"
+              << ", preserved=" << (preserve ? "yes" : "no") << ")" << std::endl;
+    std::cout.flags(old_flags);
+    std::cout.precision(old_prec);
+}
+
 PagedBlockManager::LaStepPlan Qwen4Engine::run_llm_step_paged(size_t seq_len,
                                                               size_t start_pos,
                                                               bool capture_per_token_la,
                                                               const EmbedOutputs& embeds) {
-    while (!pa_block_mgr_.ensure_gqa_blocks_for(start_pos + seq_len)) {
-        if (!pa_prefix_cache_.evict_lru_for_gqa(pa_block_mgr_)) {
-            throw std::runtime_error(
-                "PagedAttention GQA block pool exhausted at total_tokens=" +
-                std::to_string(start_pos + seq_len) + " (max=" +
-                std::to_string(pa_block_mgr_.max_tokens()) +
-                "). Increase --pa-gqa-blocks or PA_NUM_GQA_BLOCKS.");
+    const size_t target_tokens = start_pos + seq_len;
+    const size_t bsz = pa_block_mgr_.block_size();
+    const size_t needed_blocks =
+        target_tokens == 0 ? 0 : (target_tokens + bsz - 1) / bsz;
+
+    if (needed_blocks > config_.pa_max_gqa_blocks) {
+        throw std::runtime_error(
+            "PagedAttention GQA block pool limit exceeded at total_tokens=" +
+            std::to_string(target_tokens) + " (max=" +
+            std::to_string(config_.pa_max_gqa_blocks * bsz) +
+            "). Increase --pa-max-gqa-blocks or PA_MAX_GQA_BLOCKS.");
+    }
+
+    if (needed_blocks > pa_block_mgr_.num_gqa_blocks()) {
+        grow_pa_gqa_pool(needed_blocks);
+    }
+
+    while (!pa_block_mgr_.ensure_gqa_blocks_for(target_tokens)) {
+        if (pa_prefix_cache_.evict_lru_for_gqa(pa_block_mgr_)) {
+            continue;
         }
+        const size_t cur_cap = pa_block_mgr_.num_gqa_blocks();
+        const size_t active_cnt = pa_block_mgr_.active_gqa_blocks().size();
+        const size_t free_cnt = pa_block_mgr_.free_gqa_block_count();
+        const size_t deficit = (needed_blocks > active_cnt) ? (needed_blocks - active_cnt) : 0;
+        const size_t extra = (deficit > free_cnt) ? (deficit - free_cnt) : 0;
+        const size_t req_cap = cur_cap + extra;
+        if (extra > 0 && req_cap <= config_.pa_max_gqa_blocks) {
+            grow_pa_gqa_pool(req_cap);
+            continue;
+        }
+        throw std::runtime_error(
+            "PagedAttention GQA block pool exhausted at total_tokens=" +
+            std::to_string(target_tokens) + " (max=" +
+            std::to_string(config_.pa_max_gqa_blocks * bsz) +
+            "). Increase --pa-max-gqa-blocks or PA_MAX_GQA_BLOCKS.");
     }
 
     const size_t needed_la_write = capture_per_token_la ? 2 : 1;
