@@ -1,4 +1,4 @@
-: ${IMAGE:=asssaf/qwen4-ov-cpp}
+: ${IMAGE:=ghcr.io/asssaf/qwen4_ov_directio:latest}
 : ${MODEL_PATH:=/var/cache/models/OpenVINO//Qwen4-35B-A3B-int4-ov}
 
 docker run --rm -it \
