@@ -35,7 +35,7 @@ Qwen4-35B-A3B combines a 35B Mixture-of-Experts (3B active) backbone with a mass
    * Pass `--no-paged-attention` / `ENABLE_PAGED_ATTENTION=0` to use the legacy `VariableState` stateful path (`ov_gpu_cache`).
    * When `openvino_mtp_model.xml` is present and `ENABLE_MTP=1`, taps `hc_hidden_states` in memory on the language model and fuses last-token slicing + cloned `lm_head` weights onto the MTP draft model (zero disk rewrite, single GPU dispatch per draft step).
 5. **OpenAI-Compatible Streaming & Tool-Calling API (`main.cpp` + `chat_template`):**
-   * Exposes `/health`, `/v1/models`, and `/v1/chat/completions` (SSE streaming & non-streaming) via `cpp-httplib` and `nlohmann/json`, with Qwen4 XML `<function=NAME><parameter=KEY>VALUE</parameter></function>` tool-call parsing for **Cline**, **Roo Code**, **Continue**, and **OpenCode**.
+   * Exposes `/health`, `/v1/models`, and `/v1/chat/completions` (SSE streaming & non-streaming) via `cpp-httplib` and `nlohmann/json`, routing `<think>...</think>` into OpenAI `reasoning_content` (`delta.reasoning_content` / `message.reasoning_content`) and parsing Qwen4 XML `<function=NAME><parameter=KEY>VALUE</parameter></function>` tool calls for **Cline**, **Roo Code**, **Continue**, and **OpenCode**.
 
 ---
 
@@ -138,6 +138,7 @@ docker run --rm -it \
 | `PA_NUM_GQA_BLOCKS` | `512` | Initial physical GQA KV blocks allocated (`block_size=16`, `512 × 16 = 8192` tokens); auto-grows on demand up to `PA_MAX_GQA_BLOCKS` |
 | `PA_MAX_GQA_BLOCKS` | `8192` | Maximum physical GQA KV blocks for on-demand auto-growth (`block_size=16`, `8192 × 16 = 131072` max context tokens; set equal to `PA_NUM_GQA_BLOCKS` to disable growth) |
 | `PREFILL_CHUNK_SIZE` | `2048` | Maximum tokens processed per prefill chunk to bound peak GPU activation memory on long prompts; `0` disables chunking |
+| `REASONING_EFFORT` | `high` | Default reasoning effort level (`xhigh`, `high`, `low`, or `off`) |
 | `PA_NUM_LA_SLOTS` | `8` | Bounded physical slot ring for GatedDeltaNet linear-attention state checkpoints (slot `0` reserved zeroed; minimum `4`) |
 | `MTP_DEVICE` | *(same as `LLM_DEVICE`)* | Target OpenVINO device for `openvino_mtp_model.xml` |
 | `LLM_DEVICE` | `GPU` | Target OpenVINO device for `openvino_language_model.xml` |

@@ -108,6 +108,7 @@ void print_usage(const char* prog) {
               << "  --no-prefix-cache        Disable hybrid KV/recurrent prefix cache (uses u8 KV cache)\n"
               << "  --prefix-cache-mb MB     Max prefix cache memory in MiB (env: MAX_PREFIX_CACHE_MB, default: 1024)\n"
               << "  --prefill-chunk-size N   Max tokens per prefill chunk, 0 disables (env: PREFILL_CHUNK_SIZE, default: 2048)\n"
+              << "  --reasoning-effort LVL   Default reasoning effort: xhigh|high|low|off (env: REASONING_EFFORT, default: high)\n"
               << "  --verify-ngram [ROW]     Verify O_DIRECT + AVX2 n-gram read on row 0 and ROW (default: 12345)\n"
               << "  --test-chat-template     Run built-in ChatML & XML tool-call self-test (no model needed)\n"
               << "  --test-mtp               Run built-in MTP graph & rollback self-test (no model needed)\n"
@@ -139,6 +140,7 @@ int main(int argc, char** argv) {
     cfg.enable_prefix_cache = env_bool("ENABLE_PREFIX_CACHE", true);
     cfg.max_prefix_cache_mb = static_cast<size_t>(std::max(0, env_int("MAX_PREFIX_CACHE_MB", 1024)));
     cfg.prefill_chunk_size = static_cast<size_t>(std::max(0, env_int("PREFILL_CHUNK_SIZE", 2048)));
+    cfg.default_reasoning_effort = env_str("REASONING_EFFORT", "high");
 
     std::string host = env_str("HOST", "0.0.0.0");
     int port = env_int("PORT", 8000);
@@ -191,6 +193,8 @@ int main(int argc, char** argv) {
             cfg.max_prefix_cache_mb = static_cast<size_t>(std::max(0, std::stoi(argv[++i])));
         } else if (arg == "--prefill-chunk-size" && i + 1 < argc) {
             cfg.prefill_chunk_size = static_cast<size_t>(std::max(0, std::stoi(argv[++i])));
+        } else if (arg == "--reasoning-effort" && i + 1 < argc) {
+            cfg.default_reasoning_effort = argv[++i];
         } else if (arg == "--verify-ngram") {
             run_verify_ngram = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -257,17 +261,32 @@ int main(int argc, char** argv) {
 
     if (run_cli_prompt) {
         try {
+            bool cli_in_think = false;
             auto res = engine->generate_from_prompt(
                 cli_prompt,
                 cli_max_tokens,
                 cli_temp,
                 cli_top_p,
-                [](const qwen4::StreamTokenEvent& ev) {
+                [&](const qwen4::StreamTokenEvent& ev) {
+                    if (!ev.reasoning_delta.empty()) {
+                        if (!cli_in_think) {
+                            std::cout << "<think>\n";
+                            cli_in_think = true;
+                        }
+                        std::cout << ev.reasoning_delta << std::flush;
+                    }
                     if (!ev.content_delta.empty()) {
+                        if (cli_in_think) {
+                            std::cout << "\n</think>\n";
+                            cli_in_think = false;
+                        }
                         std::cout << ev.content_delta << std::flush;
                     }
                     return true;
                 });
+            if (cli_in_think) {
+                std::cout << "\n</think>\n";
+            }
             std::cout << "\n\n[Done] finish_reason=" << res.finish_reason
                       << " prompt_tokens=" << res.prompt_tokens
                       << " completion_tokens=" << res.completion_tokens;
@@ -376,6 +395,31 @@ int main(int argc, char** argv) {
         if (payload.contains("ignore_eos") && payload["ignore_eos"].is_boolean()) {
             greq.ignore_eos = payload["ignore_eos"].get<bool>();
         }
+        if (payload.contains("reasoning_effort") && payload["reasoning_effort"].is_string()) {
+            greq.reasoning_effort = payload["reasoning_effort"].get<std::string>();
+        } else if (payload.contains("reasoning") && payload["reasoning"].is_object() &&
+                   payload["reasoning"].contains("effort") &&
+                   payload["reasoning"]["effort"].is_string()) {
+            greq.reasoning_effort = payload["reasoning"]["effort"].get<std::string>();
+        }
+        if (payload.contains("enable_thinking") && payload["enable_thinking"].is_boolean()) {
+            greq.enable_thinking = payload["enable_thinking"].get<bool>() ? 1 : 0;
+        } else if (payload.contains("chat_template_kwargs") &&
+                   payload["chat_template_kwargs"].is_object()) {
+            const auto& ctk = payload["chat_template_kwargs"];
+            if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_boolean()) {
+                greq.enable_thinking = ctk["enable_thinking"].get<bool>() ? 1 : 0;
+            }
+        }
+        if (payload.contains("preserve_thinking") && payload["preserve_thinking"].is_boolean()) {
+            greq.preserve_thinking = payload["preserve_thinking"].get<bool>();
+        } else if (payload.contains("chat_template_kwargs") &&
+                   payload["chat_template_kwargs"].is_object()) {
+            const auto& ctk = payload["chat_template_kwargs"];
+            if (ctk.contains("preserve_thinking") && ctk["preserve_thinking"].is_boolean()) {
+                greq.preserve_thinking = ctk["preserve_thinking"].get<bool>();
+            }
+        }
         if (payload.contains("stop")) {
             if (payload["stop"].is_string()) {
                 greq.stop.push_back(payload["stop"].get<std::string>());
@@ -446,6 +490,27 @@ int main(int argc, char** argv) {
                             [&](const qwen4::StreamTokenEvent& ev) -> bool {
                                 if (!ensure_role_sent()) {
                                     return false;
+                                }
+                                if (!ev.reasoning_delta.empty()) {
+                                    nlohmann::json r_chunk = {
+                                        {"id", comp_id},
+                                        {"object", "chat.completion.chunk"},
+                                        {"created", created},
+                                        {"model", model_id},
+                                        {
+                                            "choices",
+                                            nlohmann::json::array({
+                                                {
+                                                    {"index", 0},
+                                                    {"delta", {{"reasoning_content", ev.reasoning_delta}}},
+                                                    {"finish_reason", nullptr},
+                                                },
+                                            }),
+                                        },
+                                    };
+                                    if (!write_sse(r_chunk)) {
+                                        return false;
+                                    }
                                 }
                                 if (!ev.content_delta.empty()) {
                                     nlohmann::json c_chunk = {
@@ -553,6 +618,9 @@ int main(int argc, char** argv) {
         try {
             qwen4::GenerationResult result = engine->generate(greq);
             nlohmann::json msg = {{"role", "assistant"}};
+            if (!result.reasoning_content.empty()) {
+                msg["reasoning_content"] = result.reasoning_content;
+            }
             if (!result.content.empty()) {
                 msg["content"] = result.content;
             } else if (!result.tool_calls.empty()) {

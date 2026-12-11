@@ -821,6 +821,21 @@ void Qwen4Engine::load_special_tokens() {
     if (tok_eot.size() == 1) {
         stop_token_ids_.insert(tok_eot[0]);
     }
+    auto tok_think_open = tokenize_unlocked("<think>");
+    if (tok_think_open.size() == 1) {
+        think_open_token_id_ = tok_think_open[0];
+    }
+    auto tok_think_close = tokenize_unlocked("</think>");
+    if (tok_think_close.size() == 1) {
+        think_close_token_id_ = tok_think_close[0];
+        const std::string probe = detokenize_unlocked({think_close_token_id_});
+        detok_strips_think_tags_ = (probe.find("</think>") == std::string::npos);
+    }
+    std::cout << "[Init] Special tokens: im_end=" << im_end_token_id_
+              << ", think_open=" << think_open_token_id_
+              << ", think_close=" << think_close_token_id_
+              << ", detok_strips_think=" << (detok_strips_think_tags_ ? "yes" : "no")
+              << std::endl;
 }
 
 std::vector<int64_t> Qwen4Engine::tokenize(const std::string& text) {
@@ -1357,7 +1372,12 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
 
     const auto t_start = std::chrono::steady_clock::now();
 
-    const FormattedPrompt fp = format_chat_prompt(req.messages, req.tools);
+    ChatFormatOptions fmt_opts;
+    fmt_opts.reasoning_effort =
+        req.reasoning_effort.empty() ? config_.default_reasoning_effort : req.reasoning_effort;
+    fmt_opts.enable_thinking = req.enable_thinking;
+    fmt_opts.preserve_thinking = req.preserve_thinking;
+    const FormattedPrompt fp = format_chat_prompt(req.messages, req.tools, fmt_opts);
     std::vector<int64_t> tokens = tokenize_unlocked(fp.prompt);
     const size_t prompt_len = tokens.size();
     if (prompt_len == 0) {
@@ -1624,7 +1644,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     }
 
     const bool has_tools = req.tools.is_array() && !req.tools.empty();
-    ToolCallStreamParser stream_parser(has_tools);
+    ToolCallStreamParser stream_parser(has_tools, fp.starts_in_thinking);
 
     GenerationResult result;
     result.prompt_tokens = prompt_len;
@@ -1676,15 +1696,29 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             }
         }
 
+        if (detok_strips_think_tags_) {
+            if (tok == think_close_token_id_) {
+                delta_text += "</think>";
+            } else if (tok == think_open_token_id_) {
+                delta_text += "<think>";
+            }
+        }
+
         if (!delta_text.empty()) {
             StreamParseDelta parsed = stream_parser.feed(delta_text);
-            if (!parsed.content_delta.empty() || !parsed.completed_tool_calls.empty()) {
+            if (!parsed.reasoning_delta.empty() || !parsed.content_delta.empty() ||
+                !parsed.completed_tool_calls.empty()) {
+                result.reasoning_content += parsed.reasoning_delta;
                 result.content += parsed.content_delta;
                 for (const auto& tc : parsed.completed_tool_calls) {
                     result.tool_calls.push_back(tc);
                 }
                 if (on_event) {
-                    StreamTokenEvent ev{parsed.content_delta, std::move(parsed.completed_tool_calls)};
+                    StreamTokenEvent ev{
+                        parsed.reasoning_delta,
+                        parsed.content_delta,
+                        std::move(parsed.completed_tool_calls),
+                    };
                     if (!on_event(ev)) {
                         aborted = true;
                         return true;
@@ -2046,13 +2080,19 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
 
     if (!aborted) {
         StreamParseDelta tail = stream_parser.finish();
-        if (!tail.content_delta.empty() || !tail.completed_tool_calls.empty()) {
+        if (!tail.reasoning_delta.empty() || !tail.content_delta.empty() ||
+            !tail.completed_tool_calls.empty()) {
+            result.reasoning_content += tail.reasoning_delta;
             result.content += tail.content_delta;
             for (const auto& tc : tail.completed_tool_calls) {
                 result.tool_calls.push_back(tc);
             }
             if (on_event) {
-                StreamTokenEvent ev{tail.content_delta, std::move(tail.completed_tool_calls)};
+                StreamTokenEvent ev{
+                    tail.reasoning_delta,
+                    tail.content_delta,
+                    std::move(tail.completed_tool_calls),
+                };
                 on_event(ev);
             }
         }
