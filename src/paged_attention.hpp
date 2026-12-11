@@ -36,8 +36,13 @@ public:
                                size_t num_la_slots = DEFAULT_NUM_LA_SLOTS,
                                size_t block_size = DEFAULT_BLOCK_SIZE);
 
-    /** Restores free block pool, sets gqa_past_len=0, and resets LA slot to ZERO_LA_SLOT. */
+    /** Releases active sequence blocks back to free list if unpinned, resets LA slot to ZERO_LA_SLOT. */
     void reset();
+
+    /** Restores a pinned prefix's GQA blocks and LA slot in O(1) after releasing prior active state. */
+    void restore_prefix(const std::vector<int32_t>& blocks,
+                        size_t past_len,
+                        int32_t la_slot);
 
     /** Ensures enough GQA blocks are allocated for target_total_tokens. Returns false if OOM. */
     bool ensure_gqa_blocks_for(size_t target_total_tokens);
@@ -45,14 +50,27 @@ public:
     /** Records committed token count without freeing blocks. */
     void commit_gqa_len(size_t new_past_len);
 
-    /** O(1) GQA rollback: updates past length and returns excess trailing blocks to the free stack. */
+    /** O(1) GQA rollback: updates past length and returns unpinned trailing blocks to the free stack. */
     void rollback_gqa_to(size_t target_past_len);
+
+    /** Reference-count pinning/unpinning for zero-copy prefix cache entries. */
+    void pin_gqa_blocks(const std::vector<int32_t>& blocks);
+    void unpin_gqa_blocks(const std::vector<int32_t>& blocks);
+    void pin_la_slot(int32_t slot);
+    void unpin_la_slot(int32_t slot);
+
+    size_t pinned_gqa_block_count() const;
+    size_t pinned_la_slot_count() const;
+    size_t unpinned_non_zero_la_slots() const;
+    size_t free_la_write_slots() const;
+    bool is_gqa_block_only_pinned_once_and_inactive(int32_t block_id) const;
+    bool can_unpin_la_slot_to_free_write(int32_t slot) const;
 
     /**
      * Plans LA read/write physical slots for the next forward pass without mutating
      * committed state. When capture_per_token is true (seq_len == 2 MTP verify),
-     * allocates 2 distinct write slots with cache_interval = 1 so both post-tok0
-     * and post-tok1 states are preserved for O(1) accept/reject selection.
+     * allocates 2 distinct unpinned write slots with cache_interval = 1 so both
+     * post-tok0 and post-tok1 states are preserved for O(1) accept/reject selection.
      * When false (prefill or 1-token step), uses cache_interval = 0 with 1 write slot.
      */
     LaStepPlan prepare_la_step(bool capture_per_token);
@@ -80,9 +98,12 @@ private:
     size_t gqa_past_len_ = 0;
     std::vector<int32_t> free_gqa_blocks_;
     std::vector<int32_t> active_gqa_blocks_;
+    std::vector<uint32_t> gqa_pin_counts_;
+    std::vector<uint8_t> gqa_in_active_;
 
     int32_t current_la_slot_ = ZERO_LA_SLOT;
     size_t la_write_cursor_ = 0;
+    std::vector<uint32_t> la_pin_counts_;
 };
 
 /**
@@ -145,6 +166,12 @@ public:
     size_t la_pool_count() const { return la_pool_count_; }
     size_t gqa_pool_bytes() const { return gqa_pool_bytes_; }
     size_t la_pool_bytes() const { return la_pool_bytes_; }
+    size_t bytes_per_gqa_block() const {
+        return num_gqa_blocks_ > 0 ? (gqa_pool_bytes_ / num_gqa_blocks_) : 0;
+    }
+    size_t bytes_per_la_slot() const {
+        return num_la_slots_ > 0 ? (la_pool_bytes_ / num_la_slots_) : 0;
+    }
 
 private:
     void zero_la_pool_tensor(ov::Tensor& tensor,
@@ -178,11 +205,80 @@ private:
     std::optional<size_t> la_cache_interval_port_;
 
     std::vector<PoolBinding> pools_;
+    size_t num_gqa_blocks_ = PagedBlockManager::DEFAULT_NUM_GQA_BLOCKS;
+    size_t num_la_slots_ = PagedBlockManager::DEFAULT_NUM_LA_SLOTS;
     size_t gqa_pool_count_ = 0;
     size_t la_pool_count_ = 0;
     size_t gqa_pool_bytes_ = 0;
     size_t la_pool_bytes_ = 0;
 };
 
-/** Offline CPU self-test for PagedBlockManager, SDPAToPagedAttention, and PagedAttentionRuntime. */
+struct PagedPrefixEntry {
+    uint64_t prefix_hash = 0;
+    std::vector<int64_t> token_ids;       // Always aligned to block_size
+    std::vector<int32_t> gqa_blocks;      // Full physical GQA block IDs pinned for this prefix
+    int32_t la_slot = PagedBlockManager::ZERO_LA_SLOT;  // Pinned LA checkpoint slot (if > 0)
+    std::vector<int64_t> ngram_history;
+    bool has_mtp_state = false;
+    std::vector<std::string> mtp_state_names;
+    std::vector<ov::Tensor> mtp_state_tensors;
+    ov::Tensor last_hc_hidden;            // [1, 1, hc_dim] at token_ids.size() - 1
+    bool is_tier1_static = false;
+    uint64_t tier1_group_hash = 0;
+    uint64_t last_used_tick = 0;
+    size_t mtp_bytes = 0;
+};
+
+/**
+ * Two-tier LRU cache over GPU-resident PagedAttention GQA blocks & LA slots.
+ * Entries pin physical blocks/slots in-place (zero GPU-to-CPU state copy),
+ * sharing common blocks across entries and evicting LRU entries under memory
+ * or LA slot pressure.
+ */
+class PagedPrefixCache {
+public:
+    void configure(size_t max_cache_mb,
+                   size_t min_prefix_tokens,
+                   size_t bytes_per_gqa_block,
+                   size_t bytes_per_la_slot);
+
+    static uint64_t hash_tokens(const int64_t* tokens, size_t len);
+
+    /** Returns longest block-aligned prefix strictly shorter than prompt_tokens.size(). */
+    const PagedPrefixEntry* find_longest_match(const std::vector<int64_t>& prompt_tokens);
+
+    /** Pins and inserts entry, replacing matching Tier 1/Tier 2 entries and enforcing caps. */
+    bool insert(PagedPrefixEntry entry, PagedBlockManager& mgr);
+
+    /** Evicts one LRU entry to reclaim GQA blocks. Returns false if cache cannot free more. */
+    bool evict_lru_for_gqa(PagedBlockManager& mgr);
+
+    /** Evicts one LRU entry to reclaim an unpinned non-zero LA write slot. Returns false if none. */
+    bool evict_lru_for_la(PagedBlockManager& mgr);
+
+    /** Unpins and clears all cached entries. */
+    void clear(PagedBlockManager& mgr);
+
+    size_t size() const { return entries_.size(); }
+    size_t current_bytes(const PagedBlockManager& mgr) const;
+    size_t max_bytes() const { return max_bytes_; }
+    size_t min_prefix_tokens() const { return min_prefix_tokens_; }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+
+private:
+    void erase_at(size_t idx, PagedBlockManager& mgr);
+
+    size_t max_bytes_ = 0;
+    size_t min_prefix_tokens_ = 64;
+    size_t bytes_per_gqa_block_ = 0;
+    size_t bytes_per_la_slot_ = 0;
+    size_t total_mtp_bytes_ = 0;
+    uint64_t tick_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    std::vector<PagedPrefixEntry> entries_;
+};
+
+/** Offline CPU self-test for PagedBlockManager, SDPAToPagedAttention, PagedAttentionRuntime & PagedPrefixCache. */
 int run_paged_attention_self_test();

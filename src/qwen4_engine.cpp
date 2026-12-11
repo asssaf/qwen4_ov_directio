@@ -548,8 +548,7 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
     std::cout << "[Init] Compiling language model on " << config_.llm_device
               << " (KV_CACHE_PRECISION=" << kv_prec.to_string()
               << ", paged_attention=" << (use_paged_attention_ ? "ON" : "OFF")
-              << ", prefix_cache="
-              << ((!use_paged_attention_ && config_.enable_prefix_cache) ? "ON" : "OFF")
+              << ", prefix_cache=" << (config_.enable_prefix_cache ? "ON" : "OFF")
               << ", mtp=" << (use_mtp_ ? "ON" : "OFF") << ")..." << std::endl;
 
     ov::AnyMap compile_props = {
@@ -571,6 +570,11 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
                     config_.pa_num_la_slots);
         pa_block_mgr_ = PagedBlockManager(
             config_.pa_num_gqa_blocks, config_.pa_num_la_slots, pa_rt_.block_size());
+        pa_prefix_cache_.configure(
+            config_.enable_prefix_cache ? config_.max_prefix_cache_mb : 0,
+            config_.min_prefix_tokens,
+            pa_rt_.bytes_per_gqa_block(),
+            pa_rt_.bytes_per_la_slot());
 
         const double gqa_mib =
             static_cast<double>(pa_rt_.gqa_pool_bytes()) / (1024.0 * 1024.0);
@@ -1014,12 +1018,21 @@ PagedBlockManager::LaStepPlan Qwen4Engine::run_llm_step_paged(size_t seq_len,
                                                               size_t start_pos,
                                                               bool capture_per_token_la,
                                                               const EmbedOutputs& embeds) {
-    if (!pa_block_mgr_.ensure_gqa_blocks_for(start_pos + seq_len)) {
-        throw std::runtime_error(
-            "PagedAttention GQA block pool exhausted at total_tokens=" +
-            std::to_string(start_pos + seq_len) + " (max=" +
-            std::to_string(pa_block_mgr_.max_tokens()) +
-            "). Increase --pa-gqa-blocks or PA_NUM_GQA_BLOCKS.");
+    while (!pa_block_mgr_.ensure_gqa_blocks_for(start_pos + seq_len)) {
+        if (!pa_prefix_cache_.evict_lru_for_gqa(pa_block_mgr_)) {
+            throw std::runtime_error(
+                "PagedAttention GQA block pool exhausted at total_tokens=" +
+                std::to_string(start_pos + seq_len) + " (max=" +
+                std::to_string(pa_block_mgr_.max_tokens()) +
+                "). Increase --pa-gqa-blocks or PA_NUM_GQA_BLOCKS.");
+        }
+    }
+
+    const size_t needed_la_write = capture_per_token_la ? 2 : 1;
+    while (pa_block_mgr_.free_la_write_slots() < needed_la_write) {
+        if (!pa_prefix_cache_.evict_lru_for_la(pa_block_mgr_)) {
+            break;
+        }
     }
 
     PagedBlockManager::LaStepPlan la_plan = pa_block_mgr_.prepare_la_step(capture_per_token_la);
@@ -1272,12 +1285,15 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         throw std::runtime_error("Prompt tokenized to 0 tokens");
     }
 
+    const size_t min_prefix_tokens =
+        use_paged_attention_ ? pa_prefix_cache_.min_prefix_tokens()
+                             : prefix_cache_.min_prefix_tokens();
+
     // Detect Tier 1 system + tools prefix boundary S
     size_t tier1_end = 0;
-    if (!use_paged_attention_ && config_.enable_prefix_cache &&
-        fp.system_prefix_char_end > 0) {
+    if (config_.enable_prefix_cache && fp.system_prefix_char_end > 0) {
         std::vector<int64_t> sys_toks = tokenize_unlocked(fp.prompt.substr(0, fp.system_prefix_char_end));
-        if (sys_toks.size() >= prefix_cache_.min_prefix_tokens() &&
+        if (sys_toks.size() >= min_prefix_tokens &&
             sys_toks.size() < prompt_len &&
             std::equal(sys_toks.begin(), sys_toks.end(), tokens.begin())) {
             tier1_end = sys_toks.size();
@@ -1288,12 +1304,19 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                     if (cand < prompt_len && detokenize_unlocked({tokens[cand]}) == "\n") {
                         ++cand;
                     }
-                    if (cand >= prefix_cache_.min_prefix_tokens() && cand < prompt_len) {
+                    if (cand >= min_prefix_tokens && cand < prompt_len) {
                         tier1_end = cand;
                     }
                     break;
                 }
             }
+        }
+    }
+    if (use_paged_attention_ && tier1_end > 0) {
+        const size_t bsz = pa_block_mgr_.block_size();
+        tier1_end = (tier1_end / bsz) * bsz;
+        if (tier1_end < min_prefix_tokens) {
+            tier1_end = 0;
         }
     }
 
@@ -1334,9 +1357,28 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             }
         }
     } else {
-        pa_block_mgr_.reset();
-        if (req_use_mtp) {
-            mtp_req_.reset_state();
+        if (const PagedPrefixEntry* hit = pa_prefix_cache_.find_longest_match(tokens)) {
+            cached_len = hit->token_ids.size();
+            pa_block_mgr_.restore_prefix(hit->gqa_blocks, cached_len, hit->la_slot);
+            const size_t copy_n = std::min(ngram_hist.size(), hit->ngram_history.size());
+            std::memcpy(ngram_hist.data(), hit->ngram_history.data(), copy_n * sizeof(int64_t));
+            state_token_count = cached_len;
+
+            if (req_use_mtp) {
+                if (hit->has_mtp_state && hit->last_hc_hidden && cached_len >= 1) {
+                    HybridPrefixCache::restore_state_list(
+                        mtp_req_, hit->mtp_state_names, hit->mtp_state_tensors);
+                    mtp_state_len = cached_len - 1;
+                    last_hc_hidden = hit->last_hc_hidden;
+                } else {
+                    req_use_mtp = false;
+                }
+            }
+        } else {
+            pa_block_mgr_.reset();
+            if (req_use_mtp) {
+                mtp_req_.reset_state();
+            }
         }
     }
 
@@ -1367,8 +1409,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     };
 
     size_t tail_begin = cached_len;
-    if (!use_paged_attention_ && config_.enable_prefix_cache &&
-        tier1_end > cached_len && tier1_end < prompt_len) {
+    if (config_.enable_prefix_cache && tier1_end > cached_len && tier1_end < prompt_len) {
         prefill_range(cached_len, tier1_end);
 
         if (req_use_mtp && tier1_end >= 2) {
@@ -1395,22 +1436,48 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             last_hc_hidden = std::move(t1_last_hc);
         }
 
-        PrefixEntry t1_entry;
-        t1_entry.token_ids.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(tier1_end));
-        t1_entry.state_tensors =
-            HybridPrefixCache::capture_states(llm_req_, t1_entry.state_names, t1_entry.byte_size);
-        t1_entry.ngram_history = ngram_hist;
-        if (req_use_mtp && mtp_state_len == tier1_end - 1 && last_hc_hidden) {
-            size_t mtp_bytes = 0;
-            t1_entry.mtp_state_tensors =
-                HybridPrefixCache::capture_states(mtp_req_, t1_entry.mtp_state_names, mtp_bytes);
-            t1_entry.last_hc_hidden = last_hc_hidden;
-            t1_entry.has_mtp_state = true;
-            t1_entry.byte_size += mtp_bytes + t1_entry.last_hc_hidden.get_byte_size();
+        if (!use_paged_attention_) {
+            PrefixEntry t1_entry;
+            t1_entry.token_ids.assign(
+                tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(tier1_end));
+            t1_entry.state_tensors =
+                HybridPrefixCache::capture_states(llm_req_, t1_entry.state_names, t1_entry.byte_size);
+            t1_entry.ngram_history = ngram_hist;
+            if (req_use_mtp && mtp_state_len == tier1_end - 1 && last_hc_hidden) {
+                size_t mtp_bytes = 0;
+                t1_entry.mtp_state_tensors =
+                    HybridPrefixCache::capture_states(mtp_req_, t1_entry.mtp_state_names, mtp_bytes);
+                t1_entry.last_hc_hidden = last_hc_hidden;
+                t1_entry.has_mtp_state = true;
+                t1_entry.byte_size += mtp_bytes + t1_entry.last_hc_hidden.get_byte_size();
+            }
+            t1_entry.is_tier1_static = true;
+            t1_entry.tier1_group_hash = tier1_group_hash;
+            prefix_cache_.insert(std::move(t1_entry));
+        } else {
+            PagedPrefixEntry t1_entry;
+            t1_entry.token_ids.assign(
+                tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(tier1_end));
+            const size_t nblocks = tier1_end / pa_block_mgr_.block_size();
+            const auto& active_blocks = pa_block_mgr_.active_gqa_blocks();
+            if (active_blocks.size() >= nblocks) {
+                t1_entry.gqa_blocks.assign(
+                    active_blocks.begin(),
+                    active_blocks.begin() + static_cast<std::ptrdiff_t>(nblocks));
+                t1_entry.la_slot = pa_block_mgr_.current_la_slot();
+                t1_entry.ngram_history = ngram_hist;
+                if (req_use_mtp && mtp_state_len == tier1_end - 1 && last_hc_hidden) {
+                    t1_entry.mtp_state_tensors = HybridPrefixCache::capture_states(
+                        mtp_req_, t1_entry.mtp_state_names, t1_entry.mtp_bytes);
+                    t1_entry.last_hc_hidden = last_hc_hidden;
+                    t1_entry.has_mtp_state = true;
+                    t1_entry.mtp_bytes += t1_entry.last_hc_hidden.get_byte_size();
+                }
+                t1_entry.is_tier1_static = true;
+                t1_entry.tier1_group_hash = tier1_group_hash;
+                pa_prefix_cache_.insert(std::move(t1_entry), pa_block_mgr_);
+            }
         }
-        t1_entry.is_tier1_static = true;
-        t1_entry.tier1_group_hash = tier1_group_hash;
-        prefix_cache_.insert(std::move(t1_entry));
 
         tail_begin = tier1_end;
         prefill_range(tier1_end, prompt_len);
@@ -1444,7 +1511,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         size_t hc_dim = 0;
         get_seq_dim(hc_tail.get_shape(), tail_len, hc_dim, "hc_hidden_states");
         ov::Tensor prev_last_hc = last_hc_hidden;
-        if (!use_paged_attention_ && config_.enable_prefix_cache) {
+        if (config_.enable_prefix_cache) {
             last_hc_hidden = extract_hc_slice(hc_tail, tail_len - 1, 1);
         }
 
@@ -1573,6 +1640,84 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     bool done = emit_token(next_tok);
     ov::Tensor pending_accept_hc0;
 
+    struct PendingPaCheckpoint {
+        bool valid = false;
+        size_t token_len = 0;
+        std::vector<int32_t> gqa_blocks;
+        int32_t la_slot = PagedBlockManager::ZERO_LA_SLOT;
+        std::vector<int64_t> ngram_history;
+        ov::Tensor last_hc_hidden;
+        ov::Tensor accept_hc0;
+    } pending_pa_t2;
+
+    struct PendingPaGuard {
+        PagedBlockManager& mgr;
+        PendingPaCheckpoint& cp;
+        ~PendingPaGuard() { release(); }
+        void release() {
+            if (cp.valid) {
+                mgr.unpin_gqa_blocks(cp.gqa_blocks);
+                mgr.unpin_la_slot(cp.la_slot);
+                cp.valid = false;
+                cp.gqa_blocks.clear();
+                cp.la_slot = PagedBlockManager::ZERO_LA_SLOT;
+            }
+        }
+    } pending_pa_guard{pa_block_mgr_, pending_pa_t2};
+
+    auto record_pa_boundary = [&](size_t boundary_len,
+                                  int32_t la_slot_at_b,
+                                  const std::vector<int64_t>& hist_at_b,
+                                  const ov::Tensor& hc_last,
+                                  const ov::Tensor& hc0_if_pair) {
+        if (!use_paged_attention_ || !config_.enable_prefix_cache ||
+            pa_prefix_cache_.max_bytes() == 0) {
+            return;
+        }
+        const size_t bsz = pa_block_mgr_.block_size();
+        if (bsz == 0 || (boundary_len % bsz) != 0 ||
+            boundary_len < pa_prefix_cache_.min_prefix_tokens() ||
+            boundary_len <= cached_len || boundary_len == tier1_end) {
+            return;
+        }
+        const size_t nblocks = boundary_len / bsz;
+        const auto& active = pa_block_mgr_.active_gqa_blocks();
+        if (active.size() < nblocks) {
+            return;
+        }
+
+        pending_pa_guard.release();
+        if (la_slot_at_b > PagedBlockManager::ZERO_LA_SLOT) {
+            while (pa_block_mgr_.unpinned_non_zero_la_slots() < 4) {
+                if (!pa_prefix_cache_.evict_lru_for_la(pa_block_mgr_)) {
+                    break;
+                }
+            }
+            if (pa_block_mgr_.unpinned_non_zero_la_slots() < 4) {
+                return;
+            }
+        }
+
+        pending_pa_t2.token_len = boundary_len;
+        pending_pa_t2.gqa_blocks.assign(
+            active.begin(), active.begin() + static_cast<std::ptrdiff_t>(nblocks));
+        pending_pa_t2.la_slot = la_slot_at_b;
+        pending_pa_t2.ngram_history = hist_at_b;
+        pending_pa_t2.last_hc_hidden = hc_last;
+        pending_pa_t2.accept_hc0 = hc0_if_pair;
+        pa_block_mgr_.pin_gqa_blocks(pending_pa_t2.gqa_blocks);
+        pa_block_mgr_.pin_la_slot(pending_pa_t2.la_slot);
+        pending_pa_t2.valid = true;
+    };
+
+    if (use_paged_attention_ && config_.enable_prefix_cache) {
+        ov::Tensor hc_for_b = last_hc_hidden;
+        if (!hc_for_b && (prompt_len % pa_block_mgr_.block_size()) == 0) {
+            // Even with MTP off, req_use_mtp is false so hc_for_b stays empty safely
+        }
+        record_pa_boundary(prompt_len, pa_block_mgr_.current_la_slot(), ngram_hist, hc_for_b, {});
+    }
+
     auto finish_pair_draft = [&](const ov::Tensor& hc_pair,
                                  size_t cur_pos,
                                  int64_t tok0,
@@ -1648,7 +1793,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                 const int64_t bonus_tok =
                     sample_logits_tensor(logits_pair, 1, req.temperature, req.top_p);
                 ov::Tensor hc_pair = llm_req_.get_tensor(llm_hc_hidden_name_);
-                if (!use_paged_attention_ && config_.enable_prefix_cache) {
+                if (config_.enable_prefix_cache) {
                     last_hc_hidden = extract_hc_slice(hc_pair, 1, 1);
                 }
 
@@ -1657,6 +1802,30 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                     done = emit_token(bonus_tok);
                 }
                 finish_pair_draft(hc_pair, cur_pos, verified_tok, bonus_tok);
+
+                if (use_paged_attention_ && config_.enable_prefix_cache) {
+                    const size_t bsz = pa_block_mgr_.block_size();
+                    if (((cur_pos + 2) % bsz) == 0 && (cur_pos + 2) <= tokens.size()) {
+                        record_pa_boundary(cur_pos + 2,
+                                           la_plan.write_slot_1,
+                                           ngram_hist,
+                                           last_hc_hidden,
+                                           extract_hc_slice(hc_pair, 0, 1));
+                    } else if (((cur_pos + 1) % bsz) == 0 && (cur_pos + 1) <= tokens.size()) {
+                        std::vector<int64_t> hist_tok0 = hist_snap;
+                        if (!hist_tok0.empty()) {
+                            for (size_t i = 0; i + 1 < hist_tok0.size(); ++i) {
+                                hist_tok0[i] = hist_snap[i + 1];
+                            }
+                            hist_tok0.back() = next_tok;
+                        }
+                        record_pa_boundary(cur_pos + 1,
+                                           la_plan.write_slot_0,
+                                           hist_tok0,
+                                           extract_hc_slice(hc_pair, 0, 1),
+                                           {});
+                    }
+                }
             } else if (use_paged_attention_) {
                 // Zero-copy O(1) rollback: select post-token-0 LA slot and shrink GQA blocks
                 pa_block_mgr_.commit_la_slot(la_plan.write_slot_0);
@@ -1670,10 +1839,15 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                     ngram_hist.back() = next_tok;
                 }
 
+                const int64_t fed_tok = next_tok;
+                ov::Tensor hc_0 =
+                    extract_hc_slice(llm_req_.get_tensor(llm_hc_hidden_name_), 0, 1);
+                if (config_.enable_prefix_cache) {
+                    last_hc_hidden = hc_0;
+                }
+
                 done = emit_token(verified_tok);
                 if (!done) {
-                    ov::Tensor hc_0 =
-                        extract_hc_slice(llm_req_.get_tensor(llm_hc_hidden_name_), 0, 1);
                     const auto td0 = std::chrono::steady_clock::now();
                     run_mtp_step(hc_0, &verified_tok, 1, cur_pos, cur_pos + 1);
                     mtp_state_len = cur_pos + 1;
@@ -1690,6 +1864,12 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                     next_tok = verified_tok;
                 } else {
                     has_draft = false;
+                }
+                (void)fed_tok;
+                if (use_paged_attention_ && config_.enable_prefix_cache &&
+                    (cur_pos + 1) <= tokens.size()) {
+                    record_pa_boundary(
+                        cur_pos + 1, la_plan.write_slot_0, ngram_hist, hc_0, {});
                 }
             } else {
                 state_token_count = cur_pos + 2;
@@ -1759,7 +1939,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             ov::Tensor hc_1;
             if (req_use_mtp) {
                 hc_1 = llm_req_.get_tensor(llm_hc_hidden_name_);
-                if (!use_paged_attention_ && config_.enable_prefix_cache) {
+                if (config_.enable_prefix_cache) {
                     last_hc_hidden = extract_hc_slice(hc_1, 0, 1);
                 }
             }
@@ -1783,6 +1963,15 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                 has_draft = true;
             } else {
                 has_draft = false;
+            }
+
+            if (use_paged_attention_ && config_.enable_prefix_cache &&
+                (cur_pos + 1) <= tokens.size()) {
+                record_pa_boundary(cur_pos + 1,
+                                   pa_block_mgr_.current_la_slot(),
+                                   ngram_hist,
+                                   last_hc_hidden,
+                                   {});
             }
         }
     }
@@ -1853,7 +2042,60 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         if (allow_t2_insert) {
             prefix_cache_.insert(std::move(t2_entry));
         }
+    } else if (use_paged_attention_ && !aborted && config_.enable_prefix_cache &&
+               pending_pa_t2.valid) {
+        const size_t M = pending_pa_t2.token_len;
+        bool allow_t2_insert = (M <= tokens.size());
+        PagedPrefixEntry t2_entry;
+        if (allow_t2_insert) {
+            t2_entry.token_ids.assign(
+                tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(M));
+            t2_entry.gqa_blocks = pending_pa_t2.gqa_blocks;
+            t2_entry.la_slot = pending_pa_t2.la_slot;
+            t2_entry.ngram_history = pending_pa_t2.ngram_history;
+            t2_entry.is_tier1_static = false;
+            t2_entry.tier1_group_hash = tier1_group_hash;
+
+            if (req_use_mtp && M >= 2) {
+                if (mtp_state_len + 2 == M && pending_pa_t2.accept_hc0) {
+                    run_mtp_step(pending_pa_t2.accept_hc0, &tokens[M - 1], 1, M - 2, M - 1);
+                    mtp_state_len = M - 1;
+                } else if (mtp_state_len >= M) {
+                    const bool mtp_all_kv = std::all_of(
+                        mtp_state_meta_.begin(),
+                        mtp_state_meta_.end(),
+                        [](const StateSlotMeta& m) { return m.is_kv_cache; });
+                    if (mtp_all_kv) {
+                        std::vector<ov::Tensor> tmp_full;
+                        std::vector<ov::Tensor> tmp_sliced;
+                        slice_request_kv_states(mtp_req_, mtp_state_meta_, M - 1, tmp_full, tmp_sliced);
+                        mtp_state_len = M - 1;
+                    }
+                }
+
+                if (mtp_state_len == M - 1 && pending_pa_t2.last_hc_hidden) {
+                    t2_entry.mtp_state_tensors = HybridPrefixCache::capture_states(
+                        mtp_req_, t2_entry.mtp_state_names, t2_entry.mtp_bytes);
+                    t2_entry.last_hc_hidden = pending_pa_t2.last_hc_hidden;
+                    t2_entry.has_mtp_state = true;
+                    t2_entry.mtp_bytes += t2_entry.last_hc_hidden.get_byte_size();
+                } else {
+                    allow_t2_insert = false;
+                }
+            }
+        }
+
+        if (allow_t2_insert) {
+            pa_prefix_cache_.insert(std::move(t2_entry), pa_block_mgr_);
+        }
+        pending_pa_guard.release();
     }
+
+    const size_t report_pcache_bytes =
+        use_paged_attention_ ? pa_prefix_cache_.current_bytes(pa_block_mgr_)
+                             : prefix_cache_.current_bytes();
+    const size_t report_pcache_entries =
+        use_paged_attention_ ? pa_prefix_cache_.size() : prefix_cache_.size();
 
     const auto t_end = std::chrono::steady_clock::now();
     result.completion_tokens = generated_ids.size();
@@ -1876,8 +2118,8 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     }
     std::cout << " | total=" << static_cast<int>(total_ms) << "ms"
               << " | ngram(hit=" << reader_->hits() << ", miss=" << reader_->misses() << ")"
-              << " | pcache=" << (prefix_cache_.current_bytes() / (1024.0 * 1024.0)) << " MiB"
-              << " (" << prefix_cache_.size() << " entries)" << std::endl;
+              << " | pcache=" << (report_pcache_bytes / (1024.0 * 1024.0)) << " MiB"
+              << " (" << report_pcache_entries << " entries)" << std::endl;
 
     if (result.mtp_total > 0) {
         const size_t rej_count = result.mtp_total - result.mtp_accepted;

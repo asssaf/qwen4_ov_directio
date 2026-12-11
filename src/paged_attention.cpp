@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -148,20 +149,53 @@ PagedBlockManager::PagedBlockManager(size_t num_gqa_blocks,
                                      size_t block_size)
     : num_gqa_blocks_(std::max<size_t>(1, num_gqa_blocks)),
       num_la_slots_(std::max<size_t>(4, num_la_slots)),
-      block_size_(std::max<size_t>(1, block_size)) {
-    reset();
-}
-
-void PagedBlockManager::reset() {
-    gqa_past_len_ = 0;
-    active_gqa_blocks_.clear();
+      block_size_(std::max<size_t>(1, block_size)),
+      gqa_pin_counts_(num_gqa_blocks_, 0),
+      gqa_in_active_(num_gqa_blocks_, 0),
+      la_pin_counts_(num_la_slots_, 0) {
     free_gqa_blocks_.resize(num_gqa_blocks_);
     // Pop from the back so allocated physical IDs start cleanly at 0, 1, 2...
     for (size_t i = 0; i < num_gqa_blocks_; ++i) {
         free_gqa_blocks_[i] = static_cast<int32_t>(num_gqa_blocks_ - 1 - i);
     }
+    reset();
+}
+
+void PagedBlockManager::reset() {
+    gqa_past_len_ = 0;
+    for (int32_t b : active_gqa_blocks_) {
+        gqa_in_active_[static_cast<size_t>(b)] = 0;
+        if (gqa_pin_counts_[static_cast<size_t>(b)] == 0) {
+            free_gqa_blocks_.push_back(b);
+        }
+    }
+    active_gqa_blocks_.clear();
     current_la_slot_ = ZERO_LA_SLOT;
-    la_write_cursor_ = 0;
+}
+
+void PagedBlockManager::restore_prefix(const std::vector<int32_t>& blocks,
+                                       size_t past_len,
+                                       int32_t la_slot) {
+    reset();
+    for (int32_t b : blocks) {
+        if (b < 0 || static_cast<size_t>(b) >= num_gqa_blocks_) {
+            throw std::runtime_error("PagedBlockManager::restore_prefix: invalid GQA block id");
+        }
+        const size_t idx = static_cast<size_t>(b);
+        if (gqa_pin_counts_[idx] == 0 && gqa_in_active_[idx] == 0) {
+            auto it = std::find(free_gqa_blocks_.begin(), free_gqa_blocks_.end(), b);
+            if (it != free_gqa_blocks_.end()) {
+                free_gqa_blocks_.erase(it);
+            }
+        }
+        gqa_in_active_[idx] = 1;
+    }
+    active_gqa_blocks_ = blocks;
+    gqa_past_len_ = past_len;
+    if (la_slot < 0 || static_cast<size_t>(la_slot) >= num_la_slots_) {
+        throw std::runtime_error("PagedBlockManager::restore_prefix: invalid LA slot");
+    }
+    current_la_slot_ = la_slot;
 }
 
 bool PagedBlockManager::ensure_gqa_blocks_for(size_t target_total_tokens) {
@@ -171,8 +205,10 @@ bool PagedBlockManager::ensure_gqa_blocks_for(size_t target_total_tokens) {
         if (free_gqa_blocks_.empty()) {
             return false;
         }
-        active_gqa_blocks_.push_back(free_gqa_blocks_.back());
+        const int32_t b = free_gqa_blocks_.back();
         free_gqa_blocks_.pop_back();
+        gqa_in_active_[static_cast<size_t>(b)] = 1;
+        active_gqa_blocks_.push_back(b);
     }
     return true;
 }
@@ -186,9 +222,112 @@ void PagedBlockManager::rollback_gqa_to(size_t target_past_len) {
     const size_t needed =
         target_past_len == 0 ? 0 : (target_past_len + block_size_ - 1) / block_size_;
     while (active_gqa_blocks_.size() > needed) {
-        free_gqa_blocks_.push_back(active_gqa_blocks_.back());
+        const int32_t b = active_gqa_blocks_.back();
         active_gqa_blocks_.pop_back();
+        gqa_in_active_[static_cast<size_t>(b)] = 0;
+        if (gqa_pin_counts_[static_cast<size_t>(b)] == 0) {
+            free_gqa_blocks_.push_back(b);
+        }
     }
+}
+
+void PagedBlockManager::pin_gqa_blocks(const std::vector<int32_t>& blocks) {
+    for (int32_t b : blocks) {
+        if (b < 0 || static_cast<size_t>(b) >= num_gqa_blocks_) {
+            throw std::runtime_error("PagedBlockManager::pin_gqa_blocks: invalid block id");
+        }
+        const size_t idx = static_cast<size_t>(b);
+        if (gqa_pin_counts_[idx] == 0 && gqa_in_active_[idx] == 0) {
+            auto it = std::find(free_gqa_blocks_.begin(), free_gqa_blocks_.end(), b);
+            if (it != free_gqa_blocks_.end()) {
+                free_gqa_blocks_.erase(it);
+            }
+        }
+        ++gqa_pin_counts_[idx];
+    }
+}
+
+void PagedBlockManager::unpin_gqa_blocks(const std::vector<int32_t>& blocks) {
+    for (int32_t b : blocks) {
+        if (b < 0 || static_cast<size_t>(b) >= num_gqa_blocks_) {
+            continue;
+        }
+        const size_t idx = static_cast<size_t>(b);
+        if (gqa_pin_counts_[idx] > 0) {
+            --gqa_pin_counts_[idx];
+            if (gqa_pin_counts_[idx] == 0 && gqa_in_active_[idx] == 0) {
+                free_gqa_blocks_.push_back(b);
+            }
+        }
+    }
+}
+
+void PagedBlockManager::pin_la_slot(int32_t slot) {
+    if (slot == ZERO_LA_SLOT) {
+        return;
+    }
+    if (slot < 0 || static_cast<size_t>(slot) >= num_la_slots_) {
+        throw std::runtime_error("PagedBlockManager::pin_la_slot: invalid LA slot");
+    }
+    ++la_pin_counts_[static_cast<size_t>(slot)];
+}
+
+void PagedBlockManager::unpin_la_slot(int32_t slot) {
+    if (slot <= ZERO_LA_SLOT || static_cast<size_t>(slot) >= num_la_slots_) {
+        return;
+    }
+    if (la_pin_counts_[static_cast<size_t>(slot)] > 0) {
+        --la_pin_counts_[static_cast<size_t>(slot)];
+    }
+}
+
+size_t PagedBlockManager::pinned_gqa_block_count() const {
+    size_t count = 0;
+    for (uint32_t c : gqa_pin_counts_) {
+        if (c > 0) ++count;
+    }
+    return count;
+}
+
+size_t PagedBlockManager::pinned_la_slot_count() const {
+    size_t count = 0;
+    for (size_t s = 1; s < num_la_slots_; ++s) {
+        if (la_pin_counts_[s] > 0) ++count;
+    }
+    return count;
+}
+
+size_t PagedBlockManager::unpinned_non_zero_la_slots() const {
+    size_t count = 0;
+    for (size_t s = 1; s < num_la_slots_; ++s) {
+        if (la_pin_counts_[s] == 0) ++count;
+    }
+    return count;
+}
+
+size_t PagedBlockManager::free_la_write_slots() const {
+    size_t count = 0;
+    for (size_t s = 1; s < num_la_slots_; ++s) {
+        if (la_pin_counts_[s] == 0 && static_cast<int32_t>(s) != current_la_slot_) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool PagedBlockManager::is_gqa_block_only_pinned_once_and_inactive(int32_t block_id) const {
+    if (block_id < 0 || static_cast<size_t>(block_id) >= num_gqa_blocks_) {
+        return false;
+    }
+    const size_t idx = static_cast<size_t>(block_id);
+    return gqa_pin_counts_[idx] == 1 && gqa_in_active_[idx] == 0;
+}
+
+bool PagedBlockManager::can_unpin_la_slot_to_free_write(int32_t slot) const {
+    if (slot <= ZERO_LA_SLOT || static_cast<size_t>(slot) >= num_la_slots_) {
+        return false;
+    }
+    return la_pin_counts_[static_cast<size_t>(slot)] == 1 && slot != current_la_slot_;
 }
 
 int32_t PagedBlockManager::pick_next_la_write_slot(int32_t forbidden_slot) {
@@ -197,12 +336,12 @@ int32_t PagedBlockManager::pick_next_la_write_slot(int32_t forbidden_slot) {
         const int32_t candidate =
             static_cast<int32_t>(1 + ((la_write_cursor_++) % usable));
         if (candidate != current_la_slot_ && candidate != forbidden_slot &&
-            candidate != ZERO_LA_SLOT) {
+            candidate != ZERO_LA_SLOT &&
+            la_pin_counts_[static_cast<size_t>(candidate)] == 0) {
             return candidate;
         }
     }
-    // Unreachable when num_la_slots_ >= 4, since usable >= 3 and <= 2 slots are excluded.
-    throw std::runtime_error("PagedBlockManager: insufficient LA slots for disjoint selection");
+    throw std::runtime_error("PagedBlockManager: insufficient unpinned LA slots");
 }
 
 PagedBlockManager::LaStepPlan PagedBlockManager::prepare_la_step(bool capture_per_token) {
@@ -259,7 +398,8 @@ void PagedAttentionRuntime::init(ov::CompiledModel& compiled,
                                  size_t num_la_slots) {
     initialized_ = false;
     use_remote_tensors_ = is_gpu_device_name(device);
-    block_size_ = PagedBlockManager::DEFAULT_BLOCK_SIZE;
+    block_size_ = use_remote_tensors_ ? PagedBlockManager::DEFAULT_BLOCK_SIZE : 32;
+    bool block_size_from_rt_info = false;
 
     inputs_embeds_port_.reset();
     input_ids_port_.reset();
@@ -283,6 +423,8 @@ void PagedAttentionRuntime::init(ov::CompiledModel& compiled,
     la_cache_interval_port_.reset();
 
     pools_.clear();
+    num_gqa_blocks_ = std::max<size_t>(1, num_gqa_blocks);
+    num_la_slots_ = std::max<size_t>(4, num_la_slots);
     gqa_pool_count_ = 0;
     la_pool_count_ = 0;
     gqa_pool_bytes_ = 0;
@@ -345,9 +487,20 @@ void PagedAttentionRuntime::init(ov::CompiledModel& compiled,
                 et = ov::element::f16;
             }
             const ov::Shape concrete = resolve_pool_shape(pshape, slots, name);
-            if (!is_la && starts_with(name, "key_cache.") && concrete.size() >= 3 &&
-                concrete[2] > 0 && block_size_ == PagedBlockManager::DEFAULT_BLOCK_SIZE) {
-                block_size_ = concrete[2];
+            if (!is_la && !block_size_from_rt_info && starts_with(name, "key_cache.")) {
+                const auto& rt_info = inp.get_rt_info();
+                auto it = rt_info.find("paged_attention_block_size");
+                if (it == rt_info.end() && inp.get_node() != nullptr) {
+                    const auto& node_rt = inp.get_node()->get_rt_info();
+                    auto nit = node_rt.find("paged_attention_block_size");
+                    if (nit != node_rt.end()) {
+                        block_size_ = nit->second.as<size_t>();
+                        block_size_from_rt_info = true;
+                    }
+                } else if (it != rt_info.end()) {
+                    block_size_ = it->second.as<size_t>();
+                    block_size_from_rt_info = true;
+                }
             }
 
             PoolBinding binding;
@@ -468,6 +621,237 @@ void PagedAttentionRuntime::bind_step_metadata(ov::InferRequest& req,
             *t.data<int32_t>() = la_plan->cache_interval;
             req.set_input_tensor(*la_cache_interval_port_, t);
         }
+    }
+}
+
+// ============================================================================
+// PagedPrefixCache
+// ============================================================================
+
+void PagedPrefixCache::configure(size_t max_cache_mb,
+                                 size_t min_prefix_tokens,
+                                 size_t bytes_per_gqa_block,
+                                 size_t bytes_per_la_slot) {
+    max_bytes_ = max_cache_mb * 1024ULL * 1024ULL;
+    min_prefix_tokens_ = min_prefix_tokens;
+    bytes_per_gqa_block_ = bytes_per_gqa_block;
+    bytes_per_la_slot_ = bytes_per_la_slot;
+}
+
+uint64_t PagedPrefixCache::hash_tokens(const int64_t* tokens, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        const uint64_t v = static_cast<uint64_t>(tokens[i]);
+        for (int b = 0; b < 8; ++b) {
+            h ^= (v >> (b * 8)) & 0xFFULL;
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+size_t PagedPrefixCache::current_bytes(const PagedBlockManager& mgr) const {
+    return mgr.pinned_gqa_block_count() * bytes_per_gqa_block_ +
+           mgr.pinned_la_slot_count() * bytes_per_la_slot_ +
+           total_mtp_bytes_;
+}
+
+void PagedPrefixCache::erase_at(size_t idx, PagedBlockManager& mgr) {
+    mgr.unpin_gqa_blocks(entries_[idx].gqa_blocks);
+    mgr.unpin_la_slot(entries_[idx].la_slot);
+    if (total_mtp_bytes_ >= entries_[idx].mtp_bytes) {
+        total_mtp_bytes_ -= entries_[idx].mtp_bytes;
+    } else {
+        total_mtp_bytes_ = 0;
+    }
+    entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(idx));
+}
+
+const PagedPrefixEntry* PagedPrefixCache::find_longest_match(
+    const std::vector<int64_t>& prompt_tokens) {
+    if (max_bytes_ == 0 || prompt_tokens.size() <= min_prefix_tokens_) {
+        ++misses_;
+        return nullptr;
+    }
+
+    size_t best_idx = entries_.size();
+    size_t best_len = 0;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const PagedPrefixEntry& e = entries_[i];
+        const size_t n = e.token_ids.size();
+        if (n >= prompt_tokens.size() || n <= best_len) {
+            continue;
+        }
+        if (std::equal(e.token_ids.begin(), e.token_ids.end(), prompt_tokens.begin())) {
+            best_len = n;
+            best_idx = i;
+        }
+    }
+
+    if (best_idx < entries_.size()) {
+        entries_[best_idx].last_used_tick = ++tick_;
+        ++hits_;
+        return &entries_[best_idx];
+    }
+
+    ++misses_;
+    return nullptr;
+}
+
+bool PagedPrefixCache::insert(PagedPrefixEntry entry, PagedBlockManager& mgr) {
+    if (max_bytes_ == 0 || entry.token_ids.size() < min_prefix_tokens_) {
+        return false;
+    }
+    if (entry.la_slot > PagedBlockManager::ZERO_LA_SLOT && mgr.num_la_slots() < 5) {
+        return false;
+    }
+
+    entry.prefix_hash = hash_tokens(entry.token_ids.data(), entry.token_ids.size());
+    entry.last_used_tick = ++tick_;
+
+    for (size_t i = entries_.size(); i > 0; --i) {
+        const size_t idx = i - 1;
+        const bool same_exact =
+            (entries_[idx].prefix_hash == entry.prefix_hash &&
+             entries_[idx].token_ids == entry.token_ids);
+        const bool same_tier2_session =
+            (!entry.is_tier1_static && entry.tier1_group_hash != 0 &&
+             !entries_[idx].is_tier1_static &&
+             entries_[idx].tier1_group_hash == entry.tier1_group_hash);
+        if (same_exact || same_tier2_session) {
+            erase_at(idx, mgr);
+        }
+    }
+
+    mgr.pin_gqa_blocks(entry.gqa_blocks);
+    if (entry.la_slot > PagedBlockManager::ZERO_LA_SLOT) {
+        mgr.pin_la_slot(entry.la_slot);
+    }
+    total_mtp_bytes_ += entry.mtp_bytes;
+    const uint64_t new_tick = entry.last_used_tick;
+    entries_.push_back(std::move(entry));
+
+    auto need_evict = [&]() -> bool {
+        if (current_bytes(mgr) > max_bytes_) {
+            return true;
+        }
+        if (mgr.num_la_slots() >= 5 && mgr.unpinned_non_zero_la_slots() < 3) {
+            return true;
+        }
+        return false;
+    };
+
+    while (need_evict() && entries_.size() > 1) {
+        size_t victim = entries_.size();
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].last_used_tick == new_tick) {
+                continue;
+            }
+            if (victim == entries_.size()) {
+                victim = i;
+            } else {
+                const bool cand_t1 = entries_[i].is_tier1_static;
+                const bool vic_t1 = entries_[victim].is_tier1_static;
+                if (cand_t1 != vic_t1) {
+                    if (!cand_t1) {
+                        victim = i;
+                    }
+                } else if (entries_[i].last_used_tick < entries_[victim].last_used_tick) {
+                    victim = i;
+                }
+            }
+        }
+        if (victim == entries_.size()) {
+            break;
+        }
+        erase_at(victim, mgr);
+    }
+
+    if (need_evict() && !entries_.empty()) {
+        erase_at(entries_.size() - 1, mgr);
+        return false;
+    }
+
+    return true;
+}
+
+bool PagedPrefixCache::evict_lru_for_gqa(PagedBlockManager& mgr) {
+    if (entries_.empty()) {
+        return false;
+    }
+
+    size_t best_unique = entries_.size();
+    size_t best_any = entries_.size();
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const auto& e = entries_[i];
+        bool frees_gqa = false;
+        for (int32_t b : e.gqa_blocks) {
+            if (mgr.is_gqa_block_only_pinned_once_and_inactive(b)) {
+                frees_gqa = true;
+                break;
+            }
+        }
+        auto better = [&](size_t cur) -> bool {
+            if (cur == entries_.size()) return true;
+            if (e.is_tier1_static != entries_[cur].is_tier1_static) {
+                return !e.is_tier1_static;
+            }
+            return e.last_used_tick < entries_[cur].last_used_tick;
+        };
+        if (frees_gqa && better(best_unique)) {
+            best_unique = i;
+        }
+        if (better(best_any)) {
+            best_any = i;
+        }
+    }
+
+    const size_t victim = (best_unique < entries_.size()) ? best_unique : best_any;
+    if (victim == entries_.size()) {
+        return false;
+    }
+    erase_at(victim, mgr);
+    return true;
+}
+
+bool PagedPrefixCache::evict_lru_for_la(PagedBlockManager& mgr) {
+    if (entries_.empty()) {
+        return false;
+    }
+
+    size_t best_free = entries_.size();
+    size_t best_any = entries_.size();
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const auto& e = entries_[i];
+        if (e.la_slot <= PagedBlockManager::ZERO_LA_SLOT) {
+            continue;
+        }
+        auto better = [&](size_t cur) -> bool {
+            if (cur == entries_.size()) return true;
+            if (e.is_tier1_static != entries_[cur].is_tier1_static) {
+                return !e.is_tier1_static;
+            }
+            return e.last_used_tick < entries_[cur].last_used_tick;
+        };
+        if (mgr.can_unpin_la_slot_to_free_write(e.la_slot) && better(best_free)) {
+            best_free = i;
+        }
+        if (e.la_slot != mgr.current_la_slot() && better(best_any)) {
+            best_any = i;
+        }
+    }
+
+    const size_t victim = (best_free < entries_.size()) ? best_free : best_any;
+    if (victim == entries_.size()) {
+        return false;
+    }
+    erase_at(victim, mgr);
+    return true;
+}
+
+void PagedPrefixCache::clear(PagedBlockManager& mgr) {
+    for (size_t i = entries_.size(); i > 0; --i) {
+        erase_at(i - 1, mgr);
     }
 }
 
@@ -731,6 +1115,8 @@ int run_paged_attention_self_test() {
         };
 
         PagedBlockManager block_mgr(16, 8, rt.block_size());
+        std::cout << "[PagedAttention Self-Test] detected block_size=" << rt.block_size()
+                  << "\n";
         // Prefill 4 tokens
         const size_t pp = 4;
         if (!check(block_mgr.ensure_gqa_blocks_for(pp), "alloc blocks for synthetic prefill")) {
@@ -792,6 +1178,149 @@ int run_paged_attention_self_test() {
         if (!check(logits_ok && slice_ok && block_mgr.gqa_past_len() == 5,
                    "PagedAttention CPU prefill + verify + rollback produces valid logits")) {
             return 1;
+        }
+
+        // 4. PagedPrefixCache + PagedBlockManager ref-counting & eviction checks
+        {
+            PagedBlockManager pm(/*num_gqa_blocks=*/4, /*num_la_slots=*/8, /*block_size=*/16);
+            PagedPrefixCache pcache;
+            // Suppose 1 MiB per GQA block, 1 MiB per LA slot; 8 MiB budget.
+            const size_t mb = 1024ULL * 1024ULL;
+            pcache.configure(/*max_cache_mb=*/8, /*min_prefix_tokens=*/16, mb, mb);
+
+            PagedPrefixEntry t1;
+            t1.token_ids.resize(16);
+            std::iota(t1.token_ids.begin(), t1.token_ids.end(), 100);
+            t1.gqa_blocks = {0};
+            t1.la_slot = 1;
+            t1.is_tier1_static = true;
+            t1.tier1_group_hash = 42;
+            if (!check(pcache.insert(t1, pm) && pm.pinned_gqa_block_count() == 1 &&
+                           pm.pinned_la_slot_count() == 1 && pm.free_gqa_block_count() == 3,
+                       "PagedPrefixCache pins Tier 1 GQA block and LA slot")) {
+                return 1;
+            }
+
+            PagedPrefixEntry t2;
+            t2.token_ids.resize(32);
+            std::iota(t2.token_ids.begin(), t2.token_ids.begin() + 16, 100);
+            std::iota(t2.token_ids.begin() + 16, t2.token_ids.end(), 200);
+            t2.gqa_blocks = {0, 1};  // shares block 0 with t1!
+            t2.la_slot = 2;
+            t2.is_tier1_static = false;
+            t2.tier1_group_hash = 42;
+            if (!check(pcache.insert(t2, pm) && pm.pinned_gqa_block_count() == 2 &&
+                           pm.pinned_la_slot_count() == 2 && pm.free_gqa_block_count() == 2,
+                       "PagedPrefixCache shares Tier 1 block 0 without double counting")) {
+                return 1;
+            }
+
+            pm.reset();
+            if (!check(pm.free_gqa_block_count() == 2 && pm.pinned_gqa_block_count() == 2,
+                       "PagedBlockManager::reset preserves pinned cache blocks")) {
+                return 1;
+            }
+
+            auto la_spec = pm.prepare_la_step(/*capture_per_token=*/true);
+            if (!check(la_spec.write_slot_0 > 0 && la_spec.write_slot_1 > 0 &&
+                           la_spec.write_slot_0 != 1 && la_spec.write_slot_0 != 2 &&
+                           la_spec.write_slot_1 != 1 && la_spec.write_slot_1 != 2,
+                       "prepare_la_step avoids pinned LA cache slots")) {
+                return 1;
+            }
+
+            if (!check(pcache.evict_lru_for_gqa(pm) && pm.free_gqa_block_count() == 3 &&
+                           pm.pinned_gqa_block_count() == 1,
+                       "evict_lru_for_gqa evicts Tier 2 first and preserves Tier 1")) {
+                return 1;
+            }
+            if (!check(pcache.evict_lru_for_la(pm) && pm.free_gqa_block_count() == 4 &&
+                           pm.pinned_la_slot_count() == 0,
+                       "evict_lru_for_la reclaims remaining pinned Tier 1 LA slot & block")) {
+                return 1;
+            }
+        }
+
+        // 5. End-to-end synthetic CPU SDPAToPagedAttention prefix cache parity test
+        {
+            PagedBlockManager pm(16, 8, rt.block_size());
+            PagedPrefixCache pcache;
+            pcache.configure(/*max_cache_mb=*/64, /*min_prefix_tokens=*/16, 1024, 1024);
+
+            const size_t bsz = rt.block_size();  // 16
+            std::vector<int64_t> full_prompt(bsz + 3);
+            for (size_t i = 0; i < full_prompt.size(); ++i) {
+                full_prompt[i] = static_cast<int64_t>(1 + (i % 50));
+            }
+
+            auto run_seq = [&](const std::vector<int64_t>& ids_vec, size_t past_len) {
+                const size_t n = ids_vec.size();
+                if (!pm.ensure_gqa_blocks_for(past_len + n)) {
+                    throw std::runtime_error("CPU prefix parity OOM");
+                }
+                ov::Tensor ids(ov::element::i64, {n});
+                std::memcpy(ids.data<int64_t>(), ids_vec.data(), n * sizeof(int64_t));
+                req.set_input_tensor(rt.input_ids_port(), ids);
+                bind_pos(past_len, n);
+                rt.bind_step_metadata(req, n, past_len, pm.active_gqa_blocks(), nullptr);
+                req.infer();
+                pm.commit_gqa_len(past_len + n);
+                auto l = req.get_output_tensor(0);
+                std::vector<float> last_logits(64);
+                const float* ptr = l.data<const float>() + (n - 1) * 64;
+                std::memcpy(last_logits.data(), ptr, 64 * sizeof(float));
+                return last_logits;
+            };
+
+            // Full baseline pass
+            pm.reset();
+            std::vector<float> baseline_logits = run_seq(full_prompt, 0);
+
+            // Cache first block_size tokens [0..bsz-1]
+            pm.reset();
+            std::vector<int64_t> prefix(full_prompt.begin(),
+                                        full_prompt.begin() + static_cast<std::ptrdiff_t>(bsz));
+            (void)run_seq(prefix, 0);
+            const int32_t cached_block0 = pm.active_gqa_blocks()[0];
+            PagedPrefixEntry pe;
+            pe.token_ids = prefix;
+            pe.gqa_blocks = {cached_block0};
+            pe.la_slot = PagedBlockManager::ZERO_LA_SLOT;
+            pe.is_tier1_static = true;
+            if (!check(pcache.insert(std::move(pe), pm),
+                       "insert CPU PagedAttention prefix entry")) {
+                return 1;
+            }
+
+            // Run unrelated prompt of same length to ensure cached block is not overwritten
+            pm.reset();
+            std::vector<int64_t> other(bsz, 42);
+            (void)run_seq(other, 0);
+            if (!check(!pm.active_gqa_blocks().empty() &&
+                           pm.active_gqa_blocks()[0] != cached_block0,
+                       "unrelated request allocates separate physical GQA block")) {
+                return 1;
+            }
+
+            // Restore cached prefix and run 3-token delta
+            const PagedPrefixEntry* hit = pcache.find_longest_match(full_prompt);
+            if (!check(hit != nullptr && hit->token_ids.size() == bsz,
+                       "find_longest_match returns cached PagedAttention prefix")) {
+                return 1;
+            }
+            pm.restore_prefix(hit->gqa_blocks, hit->token_ids.size(), hit->la_slot);
+            std::vector<int64_t> delta(full_prompt.begin() + static_cast<std::ptrdiff_t>(bsz),
+                                       full_prompt.end());
+            std::vector<float> cached_logits = run_seq(delta, bsz);
+
+            float max_diff = 0.0f;
+            for (size_t k = 0; k < 64; ++k) {
+                max_diff = std::max(max_diff, std::fabs(baseline_logits[k] - cached_logits[k]));
+            }
+            if (!check(max_diff < 1e-5f,
+                       "PagedAttention prefix cache restore + delta matches baseline logits")) {
+                return 1;
+            }
         }
     } catch (const std::exception& e) {
         std::cerr << "[PagedAttention Self-Test] FAIL: exception in synthetic test: "

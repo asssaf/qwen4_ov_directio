@@ -94,22 +94,23 @@ public:
 
     size_t prefix_cache_bytes() const {
         std::lock_guard<std::mutex> lock(engine_mutex_);
-        return prefix_cache_.current_bytes();
+        return use_paged_attention_ ? pa_prefix_cache_.current_bytes(pa_block_mgr_)
+                                    : prefix_cache_.current_bytes();
     }
 
     size_t prefix_cache_entries() const {
         std::lock_guard<std::mutex> lock(engine_mutex_);
-        return prefix_cache_.size();
+        return use_paged_attention_ ? pa_prefix_cache_.size() : prefix_cache_.size();
     }
 
     uint64_t prefix_cache_hits() const {
         std::lock_guard<std::mutex> lock(engine_mutex_);
-        return prefix_cache_.hits();
+        return use_paged_attention_ ? pa_prefix_cache_.hits() : prefix_cache_.hits();
     }
 
     uint64_t prefix_cache_misses() const {
         std::lock_guard<std::mutex> lock(engine_mutex_);
-        return prefix_cache_.misses();
+        return use_paged_attention_ ? pa_prefix_cache_.misses() : prefix_cache_.misses();
     }
 
     uint64_t ngram_cache_hits() const {
@@ -300,10 +301,11 @@ private:
     uint64_t mtp_accepted_total_ = 0;
     uint64_t mtp_drafted_total_ = 0;
 
-    // PagedAttention + Linear-Attention ring runtime
+    // PagedAttention + Linear-Attention ring runtime & zero-copy prefix cache
     bool use_paged_attention_ = false;
     PagedAttentionRuntime pa_rt_;
     PagedBlockManager pa_block_mgr_;
+    PagedPrefixCache pa_prefix_cache_;
 };
 
 }  // namespace qwen4
