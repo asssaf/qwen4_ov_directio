@@ -5,6 +5,7 @@
 #include <openvino/pass/sdpa_to_paged_attention.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -360,10 +361,37 @@ void fetch_ngram_rows(NgramDirectReader& reader,
 
 }  // namespace
 
+std::string normalize_gpu_cache_mode(const std::string& raw) {
+    size_t b = 0;
+    while (b < raw.size() && std::isspace(static_cast<unsigned char>(raw[b]))) {
+        ++b;
+    }
+    size_t e = raw.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) {
+        --e;
+    }
+    std::string s = raw.substr(b, e - b);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (s.empty() || s == "size" || s == "optimize_size" || s == "weightless") {
+        return "size";
+    }
+    if (s == "speed" || s == "optimize_speed" || s == "full") {
+        return "speed";
+    }
+    if (s == "off" || s == "none" || s == "0" || s == "false" || s == "disabled") {
+        return "off";
+    }
+    throw std::invalid_argument(
+        "Invalid gpu_cache_mode '" + raw + "' (expected: size, speed, or off)");
+}
+
 Qwen4Engine::Qwen4Engine(EngineConfig config)
     : config_(std::move(config)),
       prefix_cache_(config_.enable_prefix_cache ? config_.max_prefix_cache_mb : 0,
                     config_.min_prefix_tokens) {
+    config_.gpu_cache_mode = normalize_gpu_cache_mode(config_.gpu_cache_mode);
     const std::filesystem::path& model_dir = config_.model_dir;
     if (!std::filesystem::exists(model_dir)) {
         throw std::runtime_error("Model directory does not exist: " + model_dir.string());
@@ -540,6 +568,25 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
     const size_t lm_head_max_tail = use_mtp_ ? 2 : 1;
     const bool sliced_lm_head = slice_llm_lm_head_in_memory(llm_model, lm_head_max_tail);
 
+    auto apply_gpu_cache_props = [&](ov::AnyMap& props,
+                                     const std::string& device,
+                                     const std::filesystem::path& cache_dir,
+                                     const std::filesystem::path& weights_bin) {
+        if (device.rfind("GPU", 0) != 0 || config_.gpu_cache_mode == "off") {
+            return;
+        }
+        props.emplace(ov::cache_dir(cache_dir.string()));
+        if (config_.gpu_cache_mode == "size") {
+            props.emplace(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
+            std::error_code ec;
+            if (!weights_bin.empty() && std::filesystem::exists(weights_bin, ec)) {
+                props.emplace(ov::weights_path(weights_bin.string()));
+            }
+        } else {
+            props.emplace(ov::cache_mode(ov::CacheMode::OPTIMIZE_SPEED));
+        }
+    };
+
     const ov::element::Type kv_prec =
         use_paged_attention_
             ? ov::element::u8
@@ -552,15 +599,15 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
               << ", prefix_cache=" << (config_.enable_prefix_cache ? "ON" : "OFF")
               << ", mtp=" << (use_mtp_ ? "ON" : "OFF")
               << ", lm_head_tail=" << (sliced_lm_head ? std::to_string(lm_head_max_tail) : "full")
-              << ", prefill_chunk=" << config_.prefill_chunk_size << ")..." << std::endl;
+              << ", prefill_chunk=" << config_.prefill_chunk_size
+              << ", gpu_cache=" << config_.gpu_cache_mode << ")..." << std::endl;
 
     ov::AnyMap compile_props = {
         ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
         ov::hint::kv_cache_precision(kv_prec),
     };
-    if (config_.llm_device.rfind("GPU", 0) == 0) {
-        compile_props.emplace(ov::cache_dir(gpu_cache_dir.string()));
-    }
+    apply_gpu_cache_props(
+        compile_props, config_.llm_device, gpu_cache_dir, model_dir / "openvino_language_model.bin");
 
     auto llm_compiled = core_.compile_model(llm_model, config_.llm_device, compile_props);
     llm_req_ = llm_compiled.create_infer_request();
@@ -617,10 +664,10 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
             ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
             ov::hint::kv_cache_precision(ov::element::f16),
         };
-        if (mtp_dev.rfind("GPU", 0) == 0) {
-            mtp_props.emplace(ov::cache_dir(mtp_cache_dir.string()));
-        }
-        std::cout << "[Init] Compiling MTP draft model on " << mtp_dev << "..." << std::endl;
+        apply_gpu_cache_props(
+            mtp_props, mtp_dev, mtp_cache_dir, model_dir / "openvino_mtp_model.bin");
+        std::cout << "[Init] Compiling MTP draft model on " << mtp_dev
+                  << " (gpu_cache=" << config_.gpu_cache_mode << ")..." << std::endl;
         auto mtp_compiled = core_.compile_model(mtp_model, mtp_dev, mtp_props);
         mtp_req_ = mtp_compiled.create_infer_request();
         mtp_state_meta_ = classify_model_variables(mtp_model, mtp_req_);

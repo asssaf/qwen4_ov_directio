@@ -36,8 +36,12 @@ struct EngineConfig {
     size_t max_prefix_cache_mb = 1024;
     size_t min_prefix_tokens = 64;
     size_t prefill_chunk_size = 2048;
+    std::string gpu_cache_mode = "size";
     std::string default_reasoning_effort = "high";
 };
+
+/// Normalizes GPU disk cache mode ("size", "speed", or "off") or throws std::invalid_argument.
+std::string normalize_gpu_cache_mode(const std::string& raw);
 
 struct GenerationRequest {
     nlohmann::json messages;
