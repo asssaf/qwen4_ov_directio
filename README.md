@@ -135,7 +135,8 @@ docker run --rm -it \
 | `MAX_PREFIX_CACHE_MB` | `1024` | Hard LRU RAM cap (MiB) for prefix state snapshots |
 | `ENABLE_MTP` | `1` | `1` enables Multi-Token Prediction speculative decoding when `openvino_mtp_model.xml` is present; `0` disables MTP |
 | `ENABLE_PAGED_ATTENTION` | `1` | `1` transforms LM with `SDPAToPagedAttention` + GPU USM block pools + `u8` KV cache + zero-copy MTP rollback; `0` uses stateful `VariableState` path |
-| `PA_NUM_GQA_BLOCKS` | `512` | Physical GQA KV blocks allocated (`block_size=16`, `512 × 16 = 8192` max context tokens) |
+| `PA_NUM_GQA_BLOCKS` | `512` | Initial physical GQA KV blocks allocated (`block_size=16`, `512 × 16 = 8192` tokens); auto-grows on demand up to `PA_MAX_GQA_BLOCKS` |
+| `PA_MAX_GQA_BLOCKS` | `8192` | Maximum physical GQA KV blocks for on-demand auto-growth (`block_size=16`, `8192 × 16 = 131072` max context tokens; set equal to `PA_NUM_GQA_BLOCKS` to disable growth) |
 | `PA_NUM_LA_SLOTS` | `8` | Bounded physical slot ring for GatedDeltaNet linear-attention state checkpoints (slot `0` reserved zeroed; minimum `4`) |
 | `MTP_DEVICE` | *(same as `LLM_DEVICE`)* | Target OpenVINO device for `openvino_mtp_model.xml` |
 | `LLM_DEVICE` | `GPU` | Target OpenVINO device for `openvino_language_model.xml` |

@@ -30,6 +30,7 @@ struct EngineConfig {
     bool enable_mtp = true;
     bool enable_paged_attention = true;
     size_t pa_num_gqa_blocks = PagedBlockManager::DEFAULT_NUM_GQA_BLOCKS;
+    size_t pa_max_gqa_blocks = PagedBlockManager::DEFAULT_MAX_GQA_BLOCKS;
     size_t pa_num_la_slots = PagedBlockManager::DEFAULT_NUM_LA_SLOTS;
     bool enable_prefix_cache = true;
     size_t max_prefix_cache_mb = 1024;
@@ -129,6 +130,20 @@ public:
         return use_paged_attention_;
     }
 
+    size_t pa_gqa_blocks() const {
+        std::lock_guard<std::mutex> lock(engine_mutex_);
+        return use_paged_attention_ ? pa_block_mgr_.num_gqa_blocks() : 0;
+    }
+
+    size_t pa_max_gqa_blocks() const {
+        return use_paged_attention_ ? config_.pa_max_gqa_blocks : 0;
+    }
+
+    size_t pa_max_context_tokens() const {
+        std::lock_guard<std::mutex> lock(engine_mutex_);
+        return use_paged_attention_ ? config_.pa_max_gqa_blocks * pa_block_mgr_.block_size() : 0;
+    }
+
     uint64_t mtp_accepted_total() const {
         std::lock_guard<std::mutex> lock(engine_mutex_);
         return mtp_accepted_total_;
@@ -173,6 +188,8 @@ private:
                                                      size_t start_pos,
                                                      bool capture_per_token_la,
                                                      const EmbedOutputs& embeds);
+
+    void grow_pa_gqa_pool(size_t min_required_blocks);
 
     void run_mtp_step(const ov::Tensor& hc_hidden,
                       const int64_t* shifted_ids,
