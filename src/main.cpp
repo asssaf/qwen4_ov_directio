@@ -17,6 +17,7 @@
 
 #include "chat_template.hpp"
 #include "ngram_direct_io.hpp"
+#include "paged_attention.hpp"
 #include "qwen4_engine.hpp"
 #include "xml_meta.hpp"
 
@@ -94,12 +95,21 @@ void print_usage(const char* prog) {
               << "  --model-dir PATH         Model directory (env: MODEL_DIR, default: Qwen4-35B-A3B-int4-ov)\n"
               << "  --model-id ID            Model ID for /v1/models (env: MODEL_ID)\n"
               << "  --device DEV             Language model OpenVINO device (env: LLM_DEVICE, default: GPU)\n"
+              << "  --mtp-device DEV         MTP draft model OpenVINO device (env: MTP_DEVICE, default: same as --device)\n"
+              << "  --mtp                    Enable Multi-Token Prediction speculative decoding (env: ENABLE_MTP=1)\n"
+              << "  --no-mtp                 Disable Multi-Token Prediction speculative decoding (env: ENABLE_MTP=0)\n"
+              << "  --paged-attention        Enable hybrid SDPAToPagedAttention + u8 KV cache (env: ENABLE_PAGED_ATTENTION=1)\n"
+              << "  --no-paged-attention     Disable PagedAttention and use stateful VariableState path (env: ENABLE_PAGED_ATTENTION=0)\n"
+              << "  --pa-gqa-blocks N        GQA KV block pool size (16 tok/block, env: PA_NUM_GQA_BLOCKS, default: 512)\n"
+              << "  --pa-la-slots N          Linear-Attention state slot ring size (env: PA_NUM_LA_SLOTS, default: 8)\n"
               << "  --host ADDR              HTTP bind address (env: HOST, default: 0.0.0.0)\n"
               << "  --port PORT              HTTP bind port (env: PORT, default: 8000)\n"
               << "  --no-prefix-cache        Disable hybrid KV/recurrent prefix cache (uses u8 KV cache)\n"
               << "  --prefix-cache-mb MB     Max prefix cache memory in MiB (env: MAX_PREFIX_CACHE_MB, default: 1024)\n"
               << "  --verify-ngram [ROW]     Verify O_DIRECT + AVX2 n-gram read on row 0 and ROW (default: 12345)\n"
               << "  --test-chat-template     Run built-in ChatML & XML tool-call self-test (no model needed)\n"
+              << "  --test-mtp               Run built-in MTP graph & rollback self-test (no model needed)\n"
+              << "  --test-paged-attention   Run built-in PagedAttention block manager & IR self-test (no model needed)\n"
               << "  --prompt TEXT            Run single-prompt CLI generation and exit\n"
               << "  --max-tokens N           Max tokens for --prompt (default: 512)\n"
               << "  --temperature T          Temperature for --prompt (default: 0.0)\n"
@@ -114,7 +124,14 @@ int main(int argc, char** argv) {
     cfg.model_dir = env_str("MODEL_DIR", "Qwen4-35B-A3B-int4-ov");
     cfg.model_id = env_str("MODEL_ID", "OpenVINO/Qwen4-35B-A3B-int4-ov");
     cfg.llm_device = env_str("LLM_DEVICE", "GPU");
+    cfg.mtp_device = env_str("MTP_DEVICE", "");
     cfg.tokenizers_ext_path = env_str("OV_TOKENIZERS_PATH", "");
+    cfg.enable_mtp = env_bool("ENABLE_MTP", true);
+    cfg.enable_paged_attention = env_bool("ENABLE_PAGED_ATTENTION", true);
+    cfg.pa_num_gqa_blocks = static_cast<size_t>(std::max(
+        1, env_int("PA_NUM_GQA_BLOCKS", static_cast<int>(PagedBlockManager::DEFAULT_NUM_GQA_BLOCKS))));
+    cfg.pa_num_la_slots = static_cast<size_t>(std::max(
+        4, env_int("PA_NUM_LA_SLOTS", static_cast<int>(PagedBlockManager::DEFAULT_NUM_LA_SLOTS))));
     cfg.enable_prefix_cache = env_bool("ENABLE_PREFIX_CACHE", true);
     cfg.max_prefix_cache_mb = static_cast<size_t>(std::max(0, env_int("MAX_PREFIX_CACHE_MB", 1024)));
 
@@ -124,6 +141,8 @@ int main(int argc, char** argv) {
     bool run_verify_ngram = false;
     int64_t verify_row_id = 12345;
     bool run_chat_test = false;
+    bool run_mtp_test = false;
+    bool run_pa_test = false;
     bool run_cli_prompt = false;
     std::string cli_prompt;
     int cli_max_tokens = 512;
@@ -141,6 +160,20 @@ int main(int argc, char** argv) {
             cfg.model_id = argv[++i];
         } else if (arg == "--device" && i + 1 < argc) {
             cfg.llm_device = argv[++i];
+        } else if (arg == "--mtp-device" && i + 1 < argc) {
+            cfg.mtp_device = argv[++i];
+        } else if (arg == "--mtp") {
+            cfg.enable_mtp = true;
+        } else if (arg == "--no-mtp") {
+            cfg.enable_mtp = false;
+        } else if (arg == "--paged-attention") {
+            cfg.enable_paged_attention = true;
+        } else if (arg == "--no-paged-attention") {
+            cfg.enable_paged_attention = false;
+        } else if (arg == "--pa-gqa-blocks" && i + 1 < argc) {
+            cfg.pa_num_gqa_blocks = static_cast<size_t>(std::max(1, std::stoi(argv[++i])));
+        } else if (arg == "--pa-la-slots" && i + 1 < argc) {
+            cfg.pa_num_la_slots = static_cast<size_t>(std::max(4, std::stoi(argv[++i])));
         } else if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
@@ -156,6 +189,10 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--test-chat-template") {
             run_chat_test = true;
+        } else if (arg == "--test-mtp") {
+            run_mtp_test = true;
+        } else if (arg == "--test-paged-attention") {
+            run_pa_test = true;
         } else if (arg == "--prompt" && i + 1 < argc) {
             run_cli_prompt = true;
             cli_prompt = argv[++i];
@@ -174,6 +211,14 @@ int main(int argc, char** argv) {
 
     if (run_chat_test) {
         return qwen4::run_chat_template_self_test() ? 0 : 1;
+    }
+
+    if (run_mtp_test) {
+        return qwen4::run_mtp_self_test() ? 0 : 1;
+    }
+
+    if (run_pa_test) {
+        return run_paged_attention_self_test();
     }
 
     if (run_verify_ngram) {
@@ -214,7 +259,11 @@ int main(int argc, char** argv) {
                 });
             std::cout << "\n\n[Done] finish_reason=" << res.finish_reason
                       << " prompt_tokens=" << res.prompt_tokens
-                      << " completion_tokens=" << res.completion_tokens << std::endl;
+                      << " completion_tokens=" << res.completion_tokens;
+            if (res.mtp_total > 0) {
+                std::cout << " mtp_accepted=" << res.mtp_accepted << "/" << res.mtp_total;
+            }
+            std::cout << std::endl;
             return 0;
         } catch (const std::exception& e) {
             std::cerr << "[Error] Generation failed: " << e.what() << "\n";
@@ -234,6 +283,10 @@ int main(int argc, char** argv) {
             {"status", "ok"},
             {"c_accel", true},
             {"model_id", engine->config().model_id},
+            {"mtp_enabled", engine->mtp_enabled()},
+            {"paged_attention_enabled", engine->paged_attention_enabled()},
+            {"mtp_accepted", engine->mtp_accepted_total()},
+            {"mtp_drafted", engine->mtp_drafted_total()},
             {"prefix_cache_enabled", engine->config().enable_prefix_cache},
             {"prefix_cache_mb", pcache_mb},
             {"prefix_cache_entries", engine->prefix_cache_entries()},

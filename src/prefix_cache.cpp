@@ -1,11 +1,132 @@
 #include "prefix_cache.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
 
 namespace qwen4 {
+
+std::vector<StateSlotMeta> classify_model_variables(const std::shared_ptr<ov::Model>& model,
+                                                    ov::InferRequest& req) {
+    std::unordered_map<std::string, ov::PartialShape> var_shapes;
+    if (model) {
+        for (const auto& v : model->get_variables()) {
+            if (v) {
+                const auto info = v->get_info();
+                var_shapes.emplace(info.variable_id, info.data_shape);
+            }
+        }
+    }
+
+    auto states = req.query_state();
+    std::vector<StateSlotMeta> meta;
+    meta.reserve(states.size());
+    for (const auto& st : states) {
+        StateSlotMeta slot;
+        slot.name = st.get_name();
+        auto it = var_shapes.find(slot.name);
+        if (it != var_shapes.end()) {
+            const ov::PartialShape& ps = it->second;
+            if (ps.rank().is_static() && ps.rank().get_length() == 4 && ps[1].is_static()) {
+                const bool d2_dyn = !ps[2].is_static();
+                const bool d3_dyn = !ps[3].is_static();
+                if (d2_dyn != d3_dyn) {
+                    slot.is_kv_cache = true;
+                    slot.kv_seq_axis = d2_dyn ? 2 : 3;
+                }
+            }
+        }
+        meta.push_back(std::move(slot));
+    }
+    return meta;
+}
+
+void slice_host_tensor_axis(const ov::Tensor& src_host,
+                            size_t axis,
+                            size_t new_len,
+                            ov::Tensor& dst_buf) {
+    const ov::Shape& src_shape = src_host.get_shape();
+    if (axis >= src_shape.size()) {
+        throw std::runtime_error("slice_host_tensor_axis: axis out of range");
+    }
+    if (new_len > src_shape[axis]) {
+        throw std::runtime_error("slice_host_tensor_axis: new_len exceeds current tensor length");
+    }
+
+    ov::Shape dst_shape = src_shape;
+    dst_shape[axis] = new_len;
+    const ov::element::Type etype = src_host.get_element_type();
+
+    if (!dst_buf || dst_buf.get_element_type() != etype || dst_buf.get_shape() != dst_shape) {
+        dst_buf = ov::Tensor(etype, dst_shape);
+    }
+
+    if (new_len == 0 || dst_buf.get_byte_size() == 0) {
+        return;
+    }
+
+    size_t outer = 1;
+    for (size_t d = 0; d < axis; ++d) {
+        outer *= src_shape[d];
+    }
+    size_t inner_elems = 1;
+    for (size_t d = axis + 1; d < src_shape.size(); ++d) {
+        inner_elems *= src_shape[d];
+    }
+
+    const size_t elem_bytes = etype.size();
+    const size_t inner_bytes = inner_elems * elem_bytes;
+    const size_t src_stride = src_shape[axis] * inner_bytes;
+    const size_t dst_stride = new_len * inner_bytes;
+
+    const auto* src_ptr = static_cast<const uint8_t*>(src_host.data());
+    auto* dst_ptr = static_cast<uint8_t*>(dst_buf.data());
+    if (outer == 1) {
+        std::memcpy(dst_ptr, src_ptr, dst_stride);
+    } else {
+        for (size_t o = 0; o < outer; ++o) {
+            std::memcpy(dst_ptr + o * dst_stride, src_ptr + o * src_stride, dst_stride);
+        }
+    }
+}
+
+void slice_request_kv_states(ov::InferRequest& req,
+                             const std::vector<StateSlotMeta>& meta,
+                             size_t target_len,
+                             std::vector<ov::Tensor>& tmp_full_bufs,
+                             std::vector<ov::Tensor>& tmp_sliced_bufs) {
+    auto states = req.query_state();
+    if (tmp_full_bufs.size() < states.size()) {
+        tmp_full_bufs.resize(states.size());
+    }
+    if (tmp_sliced_bufs.size() < states.size()) {
+        tmp_sliced_bufs.resize(states.size());
+    }
+
+    const size_t count = std::min(states.size(), meta.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (!meta[i].is_kv_cache) {
+            continue;
+        }
+        ov::Tensor cur = states[i].get_state();
+        const ov::Shape& sh = cur.get_shape();
+        if (meta[i].kv_seq_axis >= sh.size() || sh[meta[i].kv_seq_axis] <= target_len) {
+            continue;
+        }
+        const ov::element::Type etype = cur.get_element_type();
+        if (!tmp_full_bufs[i] || tmp_full_bufs[i].get_element_type() != etype ||
+            tmp_full_bufs[i].get_shape() != sh) {
+            tmp_full_bufs[i] = ov::Tensor(etype, sh);
+        }
+        if (cur.get_byte_size() > 0) {
+            cur.copy_to(tmp_full_bufs[i]);
+        }
+        slice_host_tensor_axis(tmp_full_bufs[i], meta[i].kv_seq_axis, target_len, tmp_sliced_bufs[i]);
+        states[i].set_state(tmp_sliced_bufs[i]);
+    }
+}
 
 HybridPrefixCache::HybridPrefixCache(size_t max_cache_mb, size_t min_prefix_tokens)
     : max_bytes_(max_cache_mb * 1024ULL * 1024ULL), min_prefix_tokens_(min_prefix_tokens) {}
@@ -88,24 +209,26 @@ std::vector<ov::Tensor> HybridPrefixCache::capture_states(ov::InferRequest& req,
     return host_tensors;
 }
 
-void HybridPrefixCache::restore_states(ov::InferRequest& req, const PrefixEntry& entry) {
+void HybridPrefixCache::restore_state_list(ov::InferRequest& req,
+                                             const std::vector<std::string>& state_names,
+                                             const std::vector<ov::Tensor>& state_tensors) {
     req.reset_state();
     auto states = req.query_state();
-    if (states.size() != entry.state_tensors.size()) {
+    if (states.size() != state_tensors.size()) {
         throw std::runtime_error("PrefixCache state count mismatch: model has " +
                                  std::to_string(states.size()) + ", snapshot has " +
-                                 std::to_string(entry.state_tensors.size()));
+                                 std::to_string(state_tensors.size()));
     }
 
     for (size_t i = 0; i < states.size(); ++i) {
-        if (states[i].get_name() == entry.state_names[i]) {
-            states[i].set_state(entry.state_tensors[i]);
+        if (i < state_names.size() && states[i].get_name() == state_names[i]) {
+            states[i].set_state(state_tensors[i]);
             continue;
         }
         bool matched = false;
-        for (size_t j = 0; j < entry.state_names.size(); ++j) {
-            if (states[i].get_name() == entry.state_names[j]) {
-                states[i].set_state(entry.state_tensors[j]);
+        for (size_t j = 0; j < state_names.size(); ++j) {
+            if (states[i].get_name() == state_names[j]) {
+                states[i].set_state(state_tensors[j]);
                 matched = true;
                 break;
             }
@@ -114,6 +237,10 @@ void HybridPrefixCache::restore_states(ov::InferRequest& req, const PrefixEntry&
             throw std::runtime_error("PrefixCache missing VariableState '" + states[i].get_name() + "'");
         }
     }
+}
+
+void HybridPrefixCache::restore_states(ov::InferRequest& req, const PrefixEntry& entry) {
+    restore_state_list(req, entry.state_names, entry.state_tensors);
 }
 
 bool HybridPrefixCache::insert(PrefixEntry entry) {

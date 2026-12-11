@@ -15,11 +15,39 @@ struct PrefixEntry {
     std::vector<std::string> state_names;
     std::vector<ov::Tensor> state_tensors;
     std::vector<int64_t> ngram_history;
+    bool has_mtp_state = false;
+    std::vector<std::string> mtp_state_names;
+    std::vector<ov::Tensor> mtp_state_tensors;
+    ov::Tensor last_hc_hidden;  // [1, 1, hc_dim] at token index token_ids.size() - 1
     bool is_tier1_static = false;
     uint64_t tier1_group_hash = 0;
     uint64_t last_used_tick = 0;
     size_t byte_size = 0;
 };
+
+struct StateSlotMeta {
+    std::string name;
+    bool is_kv_cache = false;
+    size_t kv_seq_axis = 2;
+};
+
+/// Classifies an InferRequest's VariableStates in query_state() order into
+/// grow-only rank-4 KV cache states vs fixed-size recurrent/conv states.
+std::vector<StateSlotMeta> classify_model_variables(const std::shared_ptr<ov::Model>& model,
+                                                    ov::InferRequest& req);
+
+/// Slices a host-resident ov::Tensor along `axis` down to `new_len`, reusing `dst_buf`.
+void slice_host_tensor_axis(const ov::Tensor& src_host,
+                            size_t axis,
+                            size_t new_len,
+                            ov::Tensor& dst_buf);
+
+/// Slices all KV-cache VariableStates in `req` down to `target_len` along their seq axis.
+void slice_request_kv_states(ov::InferRequest& req,
+                             const std::vector<StateSlotMeta>& meta,
+                             size_t target_len,
+                             std::vector<ov::Tensor>& tmp_full_bufs,
+                             std::vector<ov::Tensor>& tmp_sliced_bufs);
 
 /// Two-tier LRU cache of hybrid OpenVINO VariableState tensors (GQA KV + GatedDeltaNet)
 /// and rolling ngram_history, strictly bounded by MAX_PREFIX_CACHE_MB.
@@ -37,6 +65,11 @@ public:
     static std::vector<ov::Tensor> capture_states(ov::InferRequest& req,
                                                   std::vector<std::string>& out_names,
                                                   size_t& out_bytes);
+
+    /// Resets req and restores a list of VariableState tensors by name.
+    static void restore_state_list(ov::InferRequest& req,
+                                   const std::vector<std::string>& state_names,
+                                   const std::vector<ov::Tensor>& state_tensors);
 
     /// Resets req and restores all VariableState tensors from entry.
     static void restore_states(ov::InferRequest& req, const PrefixEntry& entry);

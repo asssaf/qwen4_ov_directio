@@ -25,13 +25,15 @@ Qwen4-35B-A3B combines a 35B Mixture-of-Experts (3B active) backbone with a mass
    * Uses `pread` with `O_DIRECT` and per-OpenMP-thread 4 KB-aligned 8 KB bounce buffers—consuming **0 bytes** of OS page cache.
    * Maintains a `2,097,152`-slot (`2^21`, ~274 MiB) direct-mapped `int8` hot-row cache guarded by 1-byte per-slot atomic spinlocks.
    * Dequantizes `int8` rows × `float16` scales using hardware **F16C + AVX2** intrinsics (`_mm256_cvtph_ps`, `_mm256_cvtepi8_epi32`, `_mm256_mul_ps`, `_mm256_cvtps_ph`) directly into persistent `ov::Tensor` buffers.
-3. **Two-Tier Hybrid KV / Recurrent Prefix Cache (`HybridPrefixCache`):**
-   * Captures and restores OpenVINO `VariableState` tensors (both 10 full-attention GQA KV caches and 30 GatedDeltaNet recurrent states) alongside rolling `ngram_history` inside a strict `MAX_PREFIX_CACHE_MB=1024` LRU RAM budget.
+3. **Two-Tier Hybrid KV / Recurrent Prefix Cache (`PagedPrefixCache` / `HybridPrefixCache`):**
+   * In PagedAttention mode (`ENABLE_PAGED_ATTENTION=1`), `PagedPrefixCache` pins full physical GQA KV blocks (`block_size = 16`) and Linear-Attention (`la.*`) checkpoint slots directly in GPU USM via reference counts (**0 ms** state copy, with shared block deduplication across Tier 1 and Tier 2) plus synchronized MTP draft states (`last_hc_hidden` + MTP KV states) within `MAX_PREFIX_CACHE_MB=1024`.
+   * In legacy stateful mode (`--no-paged-attention`), `HybridPrefixCache` captures and restores OpenVINO `VariableState` tensors (both GQA KV caches and GatedDeltaNet recurrent states).
    * Tier 1 caches the static system prompt + `<tools>` prefix across sessions; Tier 2 caches the latest multi-turn conversation checkpoint so follow-up turns prefill only the new delta tokens.
-4. **Intel Arc iGPU Execution & Native Tokenization (`Qwen4Engine`):**
+4. **Intel Arc iGPU Execution, Hybrid PagedAttention + MTP & Native Tokenization (`Qwen4Engine` + `PagedAttentionRuntime`):**
    * Loads `libopenvino_tokenizers.so` to run `openvino_tokenizer.xml` and `openvino_detokenizer.xml` on `"CPU"`.
-   * Compiles `openvino_language_model.xml` on `"GPU"` with `PERFORMANCE_HINT=LATENCY`, persistent shader caching (`ov_gpu_cache`), and `KV_CACHE_PRECISION=f16` (when prefix caching is enabled) or `u8` (when `ENABLE_PREFIX_CACHE=0`).
-   * Uses persistent `seq_len=1` `ov::Tensor` bindings during decode for zero-allocation token generation.
+   * By default (`ENABLE_PAGED_ATTENTION=1`), applies OpenVINO's native `ov::pass::SDPAToPagedAttention` transformation to convert all GQA KV caches and GatedDeltaNet linear-attention (`la.*`) states into explicit GPU USM `ov::RemoteTensor` block pools (`KV_CACHE_PRECISION=u8`, persistent cache in `ov_pa_gpu_cache`). Rolling back a rejected MTP draft token takes **0 ns** on GPU (freeing trailing GQA block IDs and selecting the post-token-0 LA slot with zero state copies and no recovery forward pass).
+   * Pass `--no-paged-attention` / `ENABLE_PAGED_ATTENTION=0` to use the legacy `VariableState` stateful path (`ov_gpu_cache`).
+   * When `openvino_mtp_model.xml` is present and `ENABLE_MTP=1`, taps `hc_hidden_states` in memory on the language model and fuses last-token slicing + cloned `lm_head` weights onto the MTP draft model (zero disk rewrite, single GPU dispatch per draft step).
 5. **OpenAI-Compatible Streaming & Tool-Calling API (`main.cpp` + `chat_template`):**
    * Exposes `/health`, `/v1/models`, and `/v1/chat/completions` (SSE streaming & non-streaming) via `cpp-httplib` and `nlohmann/json`, with Qwen4 XML `<function=NAME><parameter=KEY>VALUE</parameter></function>` tool-call parsing for **Cline**, **Roo Code**, **Continue**, and **OpenCode**.
 
@@ -62,6 +64,12 @@ huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3
 # Self-test ChatML formatter & XML tool-call parser (no model required)
 ./build/qwen4-ov-cpp --test-chat-template
 
+# Self-test MTP in-memory graph surgery, selective rollback & prefix cache sync (no model required)
+./build/qwen4-ov-cpp --test-mtp
+
+# Self-test PagedAttention block manager, Linear-Attention slot ring & SDPAToPagedAttention IR (no model required)
+./build/qwen4-ov-cpp --test-paged-attention
+
 # Verify O_DIRECT + F16C/AVX2 n-gram dequantization accuracy
 ./build/qwen4-ov-cpp --verify-ngram 12345
 
@@ -84,8 +92,13 @@ huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3
 | `MODEL_ID` | `OpenVINO/Qwen4-35B-A3B-int4-ov` | Model identifier advertised on `/v1/models` |
 | `HOST` | `0.0.0.0` | Bind address for HTTP server |
 | `PORT` | `8000` | HTTP server port |
-| `ENABLE_PREFIX_CACHE` | `1` | `1` enables two-tier hybrid KV/GatedDeltaNet/`ngram_history` prefix caching (`f16` KV); `0` disables it (`u8` KV) |
+| `ENABLE_PREFIX_CACHE` | `1` | `1` enables two-tier hybrid KV/GatedDeltaNet/`ngram_history`/MTP prefix caching (zero-copy USM pinning under PagedAttention, `VariableState` snapshots under `--no-paged-attention`); `0` disables it |
 | `MAX_PREFIX_CACHE_MB` | `1024` | Hard LRU RAM cap (MiB) for prefix state snapshots |
+| `ENABLE_MTP` | `1` | `1` enables Multi-Token Prediction speculative decoding when `openvino_mtp_model.xml` is present; `0` disables MTP |
+| `ENABLE_PAGED_ATTENTION` | `1` | `1` transforms LM with `SDPAToPagedAttention` + GPU USM block pools + `u8` KV cache + zero-copy MTP rollback; `0` uses stateful `VariableState` path |
+| `PA_NUM_GQA_BLOCKS` | `512` | Physical GQA KV blocks allocated (`block_size=16`, `512 × 16 = 8192` max context tokens) |
+| `PA_NUM_LA_SLOTS` | `8` | Bounded physical slot ring for GatedDeltaNet linear-attention state checkpoints (slot `0` reserved zeroed; minimum `4`) |
+| `MTP_DEVICE` | *(same as `LLM_DEVICE`)* | Target OpenVINO device for `openvino_mtp_model.xml` |
 | `LLM_DEVICE` | `GPU` | Target OpenVINO device for `openvino_language_model.xml` |
 | `OV_TOKENIZERS_PATH` | *(auto)* | Explicit path to `libopenvino_tokenizers.so` |
 
@@ -129,5 +142,6 @@ llm-benchy --base-url http://localhost:8000/v1 --model OpenVINO/Qwen4-35B-A3B-in
 * `src/ngram_direct_io.hpp` / `src/ngram_direct_io.cpp` — OpenMP `O_DIRECT` NVMe reader, 2M-slot bounded cache, and F16C/AVX2 dequantizer.
 * `src/chat_template.hpp` / `src/chat_template.cpp` — Qwen4 ChatML formatter and streaming/batch XML `<function=...>` tool-call parser.
 * `src/prefix_cache.hpp` / `src/prefix_cache.cpp` — Two-tier LRU hybrid `VariableState` + `ngram_history` prefix cache.
+* `src/paged_attention.hpp` / `src/paged_attention.cpp` — Hybrid `SDPAToPagedAttention` GQA block manager, Linear-Attention (`la.*`) checkpoint ring, GPU USM `RemoteTensor` pool allocator, and self-test.
 * `src/qwen4_engine.hpp` / `src/qwen4_engine.cpp` — OpenVINO CPU/GPU pipeline, zero-copy decode buffers, and sampling.
 * `src/main.cpp` — CLI runner and OpenAI-compatible HTTP/SSE server.
