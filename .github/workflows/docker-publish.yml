@@ -1,0 +1,106 @@
+name: Build and Publish Docker Image
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      ov_version:
+        description: 'Optional OpenVINO nightly version (leave empty for latest)'
+        required: false
+        default: ''
+        type: string
+      target_march:
+        description: 'Target CPU architecture (-march=)'
+        required: false
+        default: 'x86-64-v3'
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (verified via git ls-remote)
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1 (verified via git ls-remote)
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0 (verified via git ls-remote)
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0 (verified via git ls-remote)
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build Docker image for self-tests
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0 (verified via git ls-remote)
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: qwen4-ov-cpp:ci
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            OV_VERSION=${{ inputs.ov_version || '' }}
+            TARGET_MARCH=${{ inputs.target_march || 'x86-64-v3' }}
+          cache-from: type=gha
+
+      - name: Run model-free self-tests
+        run: |
+          docker run --rm qwen4-ov-cpp:ci --test-chat-template
+          docker run --rm qwen4-ov-cpp:ci --test-mtp
+          docker run --rm qwen4-ov-cpp:ci --test-paged-attention
+
+      - name: Push Docker image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0 (verified via git ls-remote)
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            OV_VERSION=${{ inputs.ov_version || '' }}
+            TARGET_MARCH=${{ inputs.target_march || 'x86-64-v3' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

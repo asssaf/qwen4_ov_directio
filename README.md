@@ -86,7 +86,13 @@ huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3
 
 ## Docker
 
-Build the zero-Python Ubuntu 24.04 image (with Intel OpenCL & Level Zero GPU runtime) from the repository root:
+Pull the prebuilt zero-Python Ubuntu 24.04 image from GitHub Container Registry (published automatically on `master` and `v*` tags via `.github/workflows/docker-publish.yml`):
+
+```bash
+docker pull ghcr.io/asssaf/qwen4_ov_directio:latest
+```
+
+Or build the image locally (with Intel OpenCL & Level Zero GPU runtime) from the repository root:
 
 ```bash
 docker build -f docker/Dockerfile -t qwen4-ov-cpp .
@@ -169,6 +175,7 @@ llm-benchy --base-url http://localhost:8000/v1 --model OpenVINO/Qwen4-35B-A3B-in
 
 ## Files
 
+* `.github/workflows/docker-publish.yml` — GitHub Actions workflow that builds, self-tests, and publishes the Docker image to GitHub Container Registry (`ghcr.io`).
 * `docker/Dockerfile` — Multi-stage, zero-Python Ubuntu 24.04 image with OpenVINO C++ runtime and Intel GPU OpenCL/Level Zero drivers.
 * `.dockerignore` — Excludes local build artifacts, SDK caches, and model directories from Docker build contexts.
 * `scripts/fetch-openvino.sh` — Downloads standalone OpenVINO C++ headers, runtime plugins, `libopenvino_tokenizers.so`, and oneTBB into `third_party/openvino/`.
