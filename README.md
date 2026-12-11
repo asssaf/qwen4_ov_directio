@@ -64,6 +64,9 @@ huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3
 # Self-test ChatML formatter & XML tool-call parser (no model required)
 ./build/qwen4-ov-cpp --test-chat-template
 
+# Self-test incremental O(1) detokenizer & tail stop-string matcher (no model required)
+./build/qwen4-ov-cpp --test-stream-detok
+
 # Self-test MTP in-memory graph surgery, selective rollback & prefix cache sync (no model required)
 ./build/qwen4-ov-cpp --test-mtp
 
@@ -104,6 +107,7 @@ Run the model-free self-tests:
 
 ```bash
 docker run --rm qwen4-ov-cpp --test-chat-template
+docker run --rm qwen4-ov-cpp --test-stream-detok
 docker run --rm qwen4-ov-cpp --test-mtp
 docker run --rm qwen4-ov-cpp --test-paged-attention
 ```
@@ -186,6 +190,7 @@ llm-benchy --base-url http://localhost:8000/v1 --model OpenVINO/Qwen4-35B-A3B-in
 * `src/xml_meta.hpp` / `src/xml_meta.cpp` — XML byte-offset parser and automatic n-gram IR graph slicer.
 * `src/ngram_direct_io.hpp` / `src/ngram_direct_io.cpp` — OpenMP `O_DIRECT` NVMe reader, 2M-slot bounded cache, and F16C/AVX2 dequantizer.
 * `src/chat_template.hpp` / `src/chat_template.cpp` — Qwen4 ChatML formatter and streaming/batch XML `<function=...>` tool-call parser.
+* `src/stream_detok.hpp` / `src/stream_detok.cpp` — Incremental $O(1)$ sliding-window UTF-8 detokenizer, bounded tail stop-string matcher, and self-test.
 * `src/prefix_cache.hpp` / `src/prefix_cache.cpp` — Two-tier LRU hybrid `VariableState` + `ngram_history` prefix cache.
 * `src/paged_attention.hpp` / `src/paged_attention.cpp` — Hybrid `SDPAToPagedAttention` GQA block manager, Linear-Attention (`la.*`) checkpoint ring, GPU USM `RemoteTensor` pool allocator, and self-test.
 * `src/qwen4_engine.hpp` / `src/qwen4_engine.cpp` — OpenVINO CPU/GPU pipeline, zero-copy decode buffers, and sampling.

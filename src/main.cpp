@@ -19,6 +19,7 @@
 #include "ngram_direct_io.hpp"
 #include "paged_attention.hpp"
 #include "qwen4_engine.hpp"
+#include "stream_detok.hpp"
 #include "xml_meta.hpp"
 
 namespace {
@@ -111,6 +112,7 @@ void print_usage(const char* prog) {
               << "  --reasoning-effort LVL   Default reasoning effort: xhigh|high|low|off (env: REASONING_EFFORT, default: high)\n"
               << "  --verify-ngram [ROW]     Verify O_DIRECT + AVX2 n-gram read on row 0 and ROW (default: 12345)\n"
               << "  --test-chat-template     Run built-in ChatML & XML tool-call self-test (no model needed)\n"
+              << "  --test-stream-detok      Run built-in incremental detokenizer & stop-matcher self-test (no model needed)\n"
               << "  --test-mtp               Run built-in MTP graph & rollback self-test (no model needed)\n"
               << "  --test-paged-attention   Run built-in PagedAttention block manager & IR self-test (no model needed)\n"
               << "  --prompt TEXT            Run single-prompt CLI generation and exit\n"
@@ -148,6 +150,7 @@ int main(int argc, char** argv) {
     bool run_verify_ngram = false;
     int64_t verify_row_id = 12345;
     bool run_chat_test = false;
+    bool run_stream_detok_test = false;
     bool run_mtp_test = false;
     bool run_pa_test = false;
     bool run_cli_prompt = false;
@@ -202,6 +205,8 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--test-chat-template") {
             run_chat_test = true;
+        } else if (arg == "--test-stream-detok") {
+            run_stream_detok_test = true;
         } else if (arg == "--test-mtp") {
             run_mtp_test = true;
         } else if (arg == "--test-paged-attention") {
@@ -226,6 +231,10 @@ int main(int argc, char** argv) {
 
     if (run_chat_test) {
         return qwen4::run_chat_template_self_test() ? 0 : 1;
+    }
+
+    if (run_stream_detok_test) {
+        return qwen4::run_stream_detok_self_test() ? 0 : 1;
     }
 
     if (run_mtp_test) {

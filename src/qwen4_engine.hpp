@@ -237,6 +237,7 @@ private:
     bool tok_out_is_i32_ = false;
     bool detok_in_is_i32_ = false;
     std::string tok_out_name_;
+    std::vector<int32_t> detok_i32_buf_;
 
     // Submodels (prefill + dedicated seq_len=1 decode + seq_len=2 verify requests)
     ov::InferRequest text_embed_req_;
