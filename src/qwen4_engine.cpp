@@ -1,4 +1,5 @@
 #include "qwen4_engine.hpp"
+#include "stream_detok.hpp"
 
 #include <openvino/pass/manager.hpp>
 #include <openvino/pass/sdpa_to_paged_attention.hpp>
@@ -114,13 +115,6 @@ size_t argmax_f16_bits(const uint16_t* data, size_t n) {
         }
     }
     return best_idx;
-}
-
-bool ends_with_utf8_replacement(const std::string& s) {
-    return s.size() >= 3 &&
-           static_cast<unsigned char>(s[s.size() - 3]) == 0xEF &&
-           static_cast<unsigned char>(s[s.size() - 2]) == 0xBF &&
-           static_cast<unsigned char>(s[s.size() - 1]) == 0xBD;
 }
 
 void fill_pos_ids_tensor(ov::Tensor& pos_tensor,
@@ -875,14 +869,14 @@ std::string Qwen4Engine::detokenize_unlocked(const std::vector<int64_t>& ids) {
     }
     ov::Tensor in_tensor;
     if (detok_in_is_i32_) {
-        in_tensor = ov::Tensor(ov::element::i32, {1, ids.size()});
-        int32_t* p = in_tensor.data<int32_t>();
+        detok_i32_buf_.resize(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
-            p[i] = static_cast<int32_t>(ids[i]);
+            detok_i32_buf_[i] = static_cast<int32_t>(ids[i]);
         }
+        in_tensor = ov::Tensor(ov::element::i32, {1, ids.size()}, detok_i32_buf_.data());
     } else {
-        in_tensor = ov::Tensor(ov::element::i64, {1, ids.size()});
-        std::memcpy(in_tensor.data<int64_t>(), ids.data(), ids.size() * sizeof(int64_t));
+        in_tensor =
+            ov::Tensor(ov::element::i64, {1, ids.size()}, const_cast<int64_t*>(ids.data()));
     }
     detokenizer_req_.set_input_tensor(0, in_tensor);
     detokenizer_req_.infer();
@@ -1655,7 +1649,9 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
 
     std::vector<int64_t> generated_ids;
     generated_ids.reserve(static_cast<size_t>(std::max(1, req.max_tokens)));
-    std::string prev_safe_text;
+    IncrementalDetokenizer inc_detok(
+        [this](const std::vector<int64_t>& ids) { return detokenize_unlocked(ids); });
+    TailStopMatcher stop_matcher(req.stop);
     bool aborted = false;
 
     auto emit_token = [&](int64_t tok) -> bool {
@@ -1667,34 +1663,8 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         generated_ids.push_back(tok);
         tokens.push_back(tok);
 
-        const std::string decoded = detokenize_unlocked(generated_ids);
-        std::string safe_text = decoded;
-        if (ends_with_utf8_replacement(safe_text)) {
-            safe_text.resize(safe_text.size() - 3);
-        }
-
-        std::string delta_text;
-        if (safe_text.size() > prev_safe_text.size()) {
-            delta_text = safe_text.substr(prev_safe_text.size());
-            prev_safe_text = safe_text;
-        }
-
-        bool hit_stop_str = false;
-        if (!req.stop.empty() && !safe_text.empty()) {
-            for (const auto& s : req.stop) {
-                if (s.empty()) {
-                    continue;
-                }
-                if (safe_text.find(s) != std::string::npos) {
-                    const size_t cut = delta_text.find(s);
-                    if (cut != std::string::npos) {
-                        delta_text.resize(cut);
-                    }
-                    hit_stop_str = true;
-                    break;
-                }
-            }
-        }
+        std::string delta_text = inc_detok.push(tok);
+        const bool hit_stop_str = stop_matcher.check_and_trim(delta_text);
 
         if (detok_strips_think_tags_) {
             if (tok == think_close_token_id_) {

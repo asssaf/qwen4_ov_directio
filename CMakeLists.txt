@@ -142,6 +142,7 @@ add_executable(qwen4-ov-cpp
     src/xml_meta.cpp
     src/ngram_direct_io.cpp
     src/chat_template.cpp
+    src/stream_detok.cpp
     src/prefix_cache.cpp
     src/paged_attention.cpp
     src/qwen4_engine.cpp

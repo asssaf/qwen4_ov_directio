@@ -86,6 +86,7 @@ jobs:
       - name: Run model-free self-tests
         run: |
           docker run --rm qwen4-ov-cpp:ci --test-chat-template
+          docker run --rm qwen4-ov-cpp:ci --test-stream-detok
           docker run --rm qwen4-ov-cpp:ci --test-mtp
           docker run --rm qwen4-ov-cpp:ci --test-paged-attention
 
