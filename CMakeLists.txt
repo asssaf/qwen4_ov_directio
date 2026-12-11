@@ -150,12 +150,16 @@ add_executable(qwen4-ov-cpp
 
 target_include_directories(qwen4-ov-cpp PRIVATE ${_ov_include_dirs})
 
+set(QWEN4_MARCH "native" CACHE STRING "Target CPU architecture passed to -march= (e.g. native, x86-64-v3)")
+
 target_compile_options(qwen4-ov-cpp PRIVATE
     -O3
-    -march=native
     -Wall
     -Wextra
 )
+if(NOT "${QWEN4_MARCH}" STREQUAL "")
+    target_compile_options(qwen4-ov-cpp PRIVATE "-march=${QWEN4_MARCH}")
+endif()
 
 if(NOT "${_detected_tok_so}" STREQUAL "")
     target_compile_definitions(qwen4-ov-cpp PRIVATE

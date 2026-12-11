@@ -84,6 +84,39 @@ huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3
 
 ---
 
+## Docker
+
+Build the zero-Python Ubuntu 24.04 image (with Intel OpenCL & Level Zero GPU runtime) from the repository root:
+
+```bash
+docker build -f docker/Dockerfile -t qwen4-ov-cpp .
+```
+
+*(Optional build arguments: `--build-arg OV_VERSION=2027.0.0.0.dev20261208`, `--build-arg OV_ARCHIVE_URL=...`, or `--build-arg TARGET_MARCH=native` to tune for the host CPU instead of portable `x86-64-v3` AVX2+F16C.)*
+
+Run the model-free self-tests:
+
+```bash
+docker run --rm qwen4-ov-cpp --test-chat-template
+docker run --rm qwen4-ov-cpp --test-mtp
+docker run --rm qwen4-ov-cpp --test-paged-attention
+```
+
+Start the OpenAI-compatible server with Intel Arc GPU passthrough:
+
+```bash
+docker run --rm -it \
+  --device /dev/dri \
+  --group-add "$(stat -c '%g' /dev/dri/renderD128)" \
+  -p 8000:8000 \
+  -v /path/to/Qwen4-35B-A3B-int4-ov:/models \
+  qwen4-ov-cpp
+```
+
+*(Mount `/models` as a writable local NVMe bind mount so `O_DIRECT` n-gram reads, sliced n-gram XMLs, and `ov_pa_gpu_cache` work cleanly. Pass `-e LLM_DEVICE=CPU` for CPU-only execution.)*
+
+---
+
 ## Configuration (Environment Variables)
 
 | Variable | Default | Description |
@@ -136,6 +169,8 @@ llm-benchy --base-url http://localhost:8000/v1 --model OpenVINO/Qwen4-35B-A3B-in
 
 ## Files
 
+* `docker/Dockerfile` — Multi-stage, zero-Python Ubuntu 24.04 image with OpenVINO C++ runtime and Intel GPU OpenCL/Level Zero drivers.
+* `.dockerignore` — Excludes local build artifacts, SDK caches, and model directories from Docker build contexts.
 * `scripts/fetch-openvino.sh` — Downloads standalone OpenVINO C++ headers, runtime plugins, `libopenvino_tokenizers.so`, and oneTBB into `third_party/openvino/`.
 * `CMakeLists.txt` — C++17 build configuration with OpenVINO SDK and `FetchContent` (`cpp-httplib`, `nlohmann/json`) setup.
 * `src/xml_meta.hpp` / `src/xml_meta.cpp` — XML byte-offset parser and automatic n-gram IR graph slicer.

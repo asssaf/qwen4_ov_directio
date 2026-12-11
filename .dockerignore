@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+build
+third_party
+Qwen4-35B-A3B-int4-ov
+spec
+pa_inspect
+pa_inspect.cpp
+PERFORMANCE_IDEAS.md
+requirements.txt.001
+*.o
+*.a
+*.so
