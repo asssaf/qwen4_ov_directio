@@ -107,6 +107,7 @@ void print_usage(const char* prog) {
               << "  --port PORT              HTTP bind port (env: PORT, default: 8000)\n"
               << "  --no-prefix-cache        Disable hybrid KV/recurrent prefix cache (uses u8 KV cache)\n"
               << "  --prefix-cache-mb MB     Max prefix cache memory in MiB (env: MAX_PREFIX_CACHE_MB, default: 1024)\n"
+              << "  --prefill-chunk-size N   Max tokens per prefill chunk, 0 disables (env: PREFILL_CHUNK_SIZE, default: 2048)\n"
               << "  --verify-ngram [ROW]     Verify O_DIRECT + AVX2 n-gram read on row 0 and ROW (default: 12345)\n"
               << "  --test-chat-template     Run built-in ChatML & XML tool-call self-test (no model needed)\n"
               << "  --test-mtp               Run built-in MTP graph & rollback self-test (no model needed)\n"
@@ -137,6 +138,7 @@ int main(int argc, char** argv) {
         4, env_int("PA_NUM_LA_SLOTS", static_cast<int>(PagedBlockManager::DEFAULT_NUM_LA_SLOTS))));
     cfg.enable_prefix_cache = env_bool("ENABLE_PREFIX_CACHE", true);
     cfg.max_prefix_cache_mb = static_cast<size_t>(std::max(0, env_int("MAX_PREFIX_CACHE_MB", 1024)));
+    cfg.prefill_chunk_size = static_cast<size_t>(std::max(0, env_int("PREFILL_CHUNK_SIZE", 2048)));
 
     std::string host = env_str("HOST", "0.0.0.0");
     int port = env_int("PORT", 8000);
@@ -187,6 +189,8 @@ int main(int argc, char** argv) {
             cfg.enable_prefix_cache = false;
         } else if (arg == "--prefix-cache-mb" && i + 1 < argc) {
             cfg.max_prefix_cache_mb = static_cast<size_t>(std::max(0, std::stoi(argv[++i])));
+        } else if (arg == "--prefill-chunk-size" && i + 1 < argc) {
+            cfg.prefill_chunk_size = static_cast<size_t>(std::max(0, std::stoi(argv[++i])));
         } else if (arg == "--verify-ngram") {
             run_verify_ngram = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {

@@ -22,10 +22,14 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/variable.hpp"
 #include "openvino/openvino.hpp"
@@ -366,7 +370,17 @@ std::shared_ptr<ov::Node> find_lm_head_matmul(const std::shared_ptr<ov::Model>& 
     }
 
     if (!llm_model->get_results().empty()) {
-        std::shared_ptr<ov::Node> cur = llm_model->get_results()[0]->input_value(0).get_node_shared_ptr();
+        std::shared_ptr<ov::op::v0::Result> logits_res;
+        for (const auto& r : llm_model->get_results()) {
+            if (r && r->output(0).get_names().count("logits") > 0) {
+                logits_res = r;
+                break;
+            }
+        }
+        if (!logits_res) {
+            logits_res = llm_model->get_results()[0];
+        }
+        std::shared_ptr<ov::Node> cur = logits_res->input_value(0).get_node_shared_ptr();
         for (int depth = 0; depth < 8 && cur; ++depth) {
             const std::string tname = cur->get_type_info().name;
             if (tname == "MatMul") {
@@ -381,6 +395,81 @@ std::shared_ptr<ov::Node> find_lm_head_matmul(const std::shared_ptr<ov::Model>& 
         }
     }
     return nullptr;
+}
+
+bool is_constant_subgraph(const ov::Output<ov::Node>& src,
+                          std::unordered_map<const ov::Node*, bool>& memo) {
+    const ov::Node* raw = src.get_node();
+    auto it = memo.find(raw);
+    if (it != memo.end()) {
+        return it->second;
+    }
+    auto node = src.get_node_shared_ptr();
+    if (std::dynamic_pointer_cast<ov::op::v0::Parameter>(node) ||
+        std::dynamic_pointer_cast<ov::op::util::ReadValueBase>(node)) {
+        memo.emplace(raw, false);
+        return false;
+    }
+    for (size_t i = 0; i < node->get_input_size(); ++i) {
+        if (!is_constant_subgraph(node->input_value(i), memo)) {
+            memo.emplace(raw, false);
+            return false;
+        }
+    }
+    memo.emplace(raw, true);
+    return true;
+}
+
+bool verify_lm_head_downstream(const std::shared_ptr<ov::Node>& lm_head_mm) {
+    std::shared_ptr<ov::Node> cur = lm_head_mm;
+    std::unordered_map<const ov::Node*, bool> const_memo;
+    for (int depth = 0; depth < 16 && cur; ++depth) {
+        const auto& targets = cur->get_output_target_inputs(0);
+        if (targets.size() != 1) {
+            std::cerr << "[Init] WARNING: Skipping lm_head pre-slicing: downstream op '"
+                      << cur->get_friendly_name() << "' has " << targets.size()
+                      << " consumers.\n";
+            return false;
+        }
+        std::shared_ptr<ov::Node> next = targets.begin()->get_node()->shared_from_this();
+        const std::string tname = next->get_type_info().name;
+        if (tname == "Result") {
+            return true;
+        }
+        if (tname == "Convert" || tname == "Squeeze" || tname == "Unsqueeze") {
+            cur = next;
+            continue;
+        }
+        if (tname == "Add") {
+            if (next->get_input_size() != 2) {
+                std::cerr << "[Init] WARNING: Skipping lm_head pre-slicing: unexpected Add arity.\n";
+                return false;
+            }
+            const size_t my_idx = targets.begin()->get_index();
+            const size_t other_idx = (my_idx == 0) ? 1 : 0;
+            if (!is_constant_subgraph(next->input_value(other_idx), const_memo)) {
+                std::cerr << "[Init] WARNING: Skipping lm_head pre-slicing: Add bias is not constant.\n";
+                return false;
+            }
+            cur = next;
+            continue;
+        }
+        if (tname == "Reshape") {
+            if (next->get_input_size() < 2 ||
+                !std::dynamic_pointer_cast<ov::op::v0::Constant>(
+                    next->input_value(1).get_node_shared_ptr())) {
+                std::cerr << "[Init] WARNING: Skipping lm_head pre-slicing: dynamic Reshape shape in '"
+                          << next->get_friendly_name() << "'.\n";
+                return false;
+            }
+            cur = next;
+            continue;
+        }
+        std::cerr << "[Init] WARNING: Skipping lm_head pre-slicing: unsupported downstream op '"
+                  << tname << "' (" << next->get_friendly_name() << ").\n";
+        return false;
+    }
+    return false;
 }
 
 }  // namespace
@@ -494,6 +583,74 @@ MtpGraphInfo prepare_mtp_models_in_memory(const std::shared_ptr<ov::Model>& llm_
     mtp_model->output(0).set_names({info.mtp_logits_output_name});
     mtp_model->validate_nodes_and_infer_types();
     return info;
+}
+
+bool slice_llm_lm_head_in_memory(const std::shared_ptr<ov::Model>& llm_model,
+                                 size_t max_tail_tokens) {
+    if (!llm_model || max_tail_tokens == 0) {
+        return false;
+    }
+
+    auto lm_head_mm = std::dynamic_pointer_cast<ov::op::v0::MatMul>(find_lm_head_matmul(llm_model));
+    if (!lm_head_mm || lm_head_mm->get_transpose_a()) {
+        return false;
+    }
+    if (!verify_lm_head_downstream(lm_head_mm)) {
+        return false;
+    }
+
+    const ov::Output<ov::Node> lhs = lm_head_mm->input_value(0);
+    const ov::PartialShape& ps = lhs.get_partial_shape();
+    if (ps.rank().is_dynamic()) {
+        return false;
+    }
+    const size_t rank = static_cast<size_t>(ps.rank().get_length());
+    size_t seq_axis = 0;
+    if (rank == 2) {
+        seq_axis = 0;
+    } else if (rank == 3) {
+        const bool d0_is_one = (ps[0].is_static() && ps[0].get_length() == 1);
+        const bool d1_is_one = (ps[1].is_static() && ps[1].get_length() == 1);
+        if (d0_is_one && !d1_is_one) {
+            seq_axis = 1;
+        } else if (d1_is_one && !d0_is_one) {
+            seq_axis = 0;
+        } else {
+            seq_axis = 1;
+        }
+    } else {
+        return false;
+    }
+
+    if (ps[seq_axis].is_static() &&
+        ps[seq_axis].get_length() <= static_cast<int64_t>(max_tail_tokens)) {
+        return false;
+    }
+
+    auto lhs_shape = std::make_shared<ov::op::v3::ShapeOf>(lhs, ov::element::i64);
+    lhs_shape->set_friendly_name("lm_head_tail_shape");
+    auto gather_idx = ov::op::v0::Constant::create(
+        ov::element::i64, ov::Shape{1}, {static_cast<int64_t>(seq_axis)});
+    auto gather_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto seq_len_1d = std::make_shared<ov::op::v8::Gather>(lhs_shape, gather_idx, gather_axis);
+    seq_len_1d->set_friendly_name("lm_head_tail_seq_len");
+
+    auto tail_const = ov::op::v0::Constant::create(
+        ov::element::i64, ov::Shape{1}, {static_cast<int64_t>(max_tail_tokens)});
+    auto zero_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    auto diff = std::make_shared<ov::op::v1::Subtract>(seq_len_1d, tail_const);
+    auto start = std::make_shared<ov::op::v1::Maximum>(diff, zero_const);
+    start->set_friendly_name("lm_head_tail_start");
+
+    auto step = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto axes = ov::op::v0::Constant::create(
+        ov::element::i64, ov::Shape{1}, {static_cast<int64_t>(seq_axis)});
+    auto sliced = std::make_shared<ov::op::v8::Slice>(lhs, start, seq_len_1d, step, axes);
+    sliced->set_friendly_name("lm_head_tail_slice");
+
+    lm_head_mm->input(0).replace_source_output(sliced->output(0));
+    llm_model->validate_nodes_and_infer_types();
+    return true;
 }
 
 bool run_mtp_self_test() {
@@ -668,6 +825,56 @@ bool run_mtp_self_test() {
             if (!check(hc_out.get_shape() == ov::Shape({1, 2, hidden_dim}),
                        "llm_model outputs tapped hc_hidden_states [1, 2, hidden_dim]")) {
                 return false;
+            }
+        }
+
+        // Verify slice_llm_lm_head_in_memory caps logits to min(seq_len, 2) while keeping full hc_hidden_states
+        {
+            if (!check(slice_llm_lm_head_in_memory(llm_model, /*max_tail_tokens=*/2),
+                       "slice_llm_lm_head_in_memory spliced tail slice before lm_head")) {
+                return false;
+            }
+            auto llm_sliced_compiled = core.compile_model(llm_model, "CPU");
+            auto llm_sliced_req = llm_sliced_compiled.create_infer_request();
+
+            for (size_t s : {size_t{1}, size_t{2}, size_t{7}}) {
+                ov::Tensor in_t(ov::element::f32, {1, s, hidden_dim});
+                float* ip = in_t.data<float>();
+                for (size_t i = 0; i < s * hidden_dim; ++i) {
+                    ip[i] = static_cast<float>((i % 11) + 1) * 0.25f;
+                }
+                llm_sliced_req.set_tensor("inputs_embeds", in_t);
+                llm_sliced_req.infer();
+
+                ov::Tensor hc_out = llm_sliced_req.get_tensor("hc_hidden_states");
+                ov::Tensor logits_out = llm_sliced_req.get_tensor("logits");
+                const size_t expected_tail = std::min<size_t>(s, 2);
+                if (!check(hc_out.get_shape() == ov::Shape({1, s, hidden_dim}) &&
+                               logits_out.get_shape() == ov::Shape({1, expected_tail, vocab_size}),
+                           "Sliced llm_model shapes valid for seq_len=" + std::to_string(s))) {
+                    return false;
+                }
+
+                const float* lp = logits_out.data<const float>();
+                double max_err = 0.0;
+                const size_t tail_start = s - expected_tail;
+                for (size_t r = 0; r < expected_tail; ++r) {
+                    const size_t src_base = (tail_start + r) * hidden_dim;
+                    for (size_t v = 0; v < vocab_size; ++v) {
+                        double expected = 0.0;
+                        for (size_t d = 0; d < hidden_dim; ++d) {
+                            expected += static_cast<double>(ip[src_base + d]) *
+                                        static_cast<double>(weight_u8[v * hidden_dim + d]);
+                        }
+                        max_err = std::max(
+                            max_err, std::abs(static_cast<double>(lp[r * vocab_size + v]) - expected));
+                    }
+                }
+                if (!check(max_err < 1e-4,
+                           "Sliced llm_model logits match exact reference for seq_len=" +
+                               std::to_string(s))) {
+                    return false;
+                }
             }
         }
 

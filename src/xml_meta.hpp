@@ -48,6 +48,12 @@ void ensure_sliced_ngram_models(ov::Core& core, const std::filesystem::path& mod
 MtpGraphInfo prepare_mtp_models_in_memory(const std::shared_ptr<ov::Model>& llm_model,
                                           const std::shared_ptr<ov::Model>& mtp_model);
 
+/// Splices a dynamic tail-slice (last min(seq_len, max_tail_tokens) tokens) before
+/// lm_head MatMul on llm_model so long prefills only project the trailing tokens.
+/// Returns true if slicing was applied.
+bool slice_llm_lm_head_in_memory(const std::shared_ptr<ov::Model>& llm_model,
+                                 size_t max_tail_tokens);
+
 /// Runs synthetic OpenVINO CPU tests for MTP graph surgery, selective rollback,
 /// and prefix-cache MTP state restoration (no model checkpoint files required).
 bool run_mtp_self_test();
