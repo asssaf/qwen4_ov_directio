@@ -36,6 +36,7 @@ struct EngineConfig {
     size_t max_prefix_cache_mb = 1024;
     size_t min_prefix_tokens = 64;
     size_t prefill_chunk_size = 2048;
+    std::string default_reasoning_effort = "high";
 };
 
 struct GenerationRequest {
@@ -46,14 +47,19 @@ struct GenerationRequest {
     float top_p = 1.0f;
     std::vector<std::string> stop;
     bool ignore_eos = false;
+    std::string reasoning_effort;
+    int enable_thinking = -1;
+    bool preserve_thinking = true;
 };
 
 struct StreamTokenEvent {
+    std::string reasoning_delta;
     std::string content_delta;
     std::vector<ParsedToolCall> tool_calls;
 };
 
 struct GenerationResult {
+    std::string reasoning_content;
     std::string content;
     std::vector<ParsedToolCall> tool_calls;
     std::string finish_reason = "stop";
@@ -316,6 +322,9 @@ private:
     // Stop tokens & cumulative MTP counters
     std::unordered_set<int64_t> stop_token_ids_;
     int64_t im_end_token_id_ = -1;
+    int64_t think_open_token_id_ = -1;
+    int64_t think_close_token_id_ = -1;
+    bool detok_strips_think_tags_ = false;
     uint64_t mtp_accepted_total_ = 0;
     uint64_t mtp_drafted_total_ = 0;
 
