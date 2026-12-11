@@ -6,4 +6,4 @@ docker run --rm -it \
       --group-add "$(stat -c '%g' /dev/dri/renderD128)" \
       -p 8000:8000 \
       -v "${MODEL_PATH}:/models" \
-      ${IMAGE} $*
+      ${IMAGE} "$@"
