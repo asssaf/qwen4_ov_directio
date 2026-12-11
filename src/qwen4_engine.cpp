@@ -1,5 +1,8 @@
 #include "qwen4_engine.hpp"
 
+#include <openvino/pass/manager.hpp>
+#include <openvino/pass/sdpa_to_paged_attention.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -121,12 +124,13 @@ bool ends_with_utf8_replacement(const std::string& s) {
 }
 
 void fill_pos_ids_tensor(ov::Tensor& pos_tensor,
-                         size_t pos_ids_rank,
-                         size_t pos_ids_dim0,
+                         size_t /*pos_ids_rank*/,
+                         size_t /*pos_ids_dim0*/,
                          size_t start_pos,
                          size_t seq_len) {
     int64_t* pos_ptr = pos_tensor.data<int64_t>();
-    const size_t planes = (pos_ids_rank == 3) ? pos_ids_dim0 : 1;
+    const ov::Shape& sh = pos_tensor.get_shape();
+    const size_t planes = (sh.size() >= 2) ? sh[0] : 1;
     for (size_t p = 0; p < planes; ++p) {
         int64_t* row = pos_ptr + p * seq_len;
         for (size_t s = 0; s < seq_len; ++s) {
@@ -135,23 +139,63 @@ void fill_pos_ids_tensor(ov::Tensor& pos_tensor,
     }
 }
 
+void get_seq_dim(const ov::Shape& shape,
+                 size_t& out_seq,
+                 size_t& out_dim,
+                 const char* what) {
+    if (shape.size() == 2) {
+        out_seq = shape[0];
+        out_dim = shape[1];
+        return;
+    }
+    if (shape.size() == 3 && shape[0] == 1) {
+        out_seq = shape[1];
+        out_dim = shape[2];
+        return;
+    }
+    if (shape.size() == 3 && shape[1] == 1) {
+        out_seq = shape[0];
+        out_dim = shape[2];
+        return;
+    }
+    throw std::runtime_error(std::string("Unexpected ") + what + " tensor shape: " +
+                             shape.to_string());
+}
+
+ov::Tensor as_3d_hc_view(const ov::Tensor& hc) {
+    const ov::Shape& sh = hc.get_shape();
+    if (sh.size() == 3 && sh[0] == 1) {
+        return hc;
+    }
+    size_t seq_len = 0;
+    size_t dim = 0;
+    get_seq_dim(sh, seq_len, dim, "hidden_states");
+    return ov::Tensor(
+        hc.get_element_type(), {1, seq_len, dim}, const_cast<void*>(hc.data()));
+}
+
 ov::Tensor extract_hc_slice(const ov::Tensor& hc, size_t start_pos, size_t count) {
     const ov::Shape& sh = hc.get_shape();
-    if (sh.size() != 3 || start_pos + count > sh[1]) {
-        throw std::runtime_error("extract_hc_slice: invalid hidden_states tensor shape or range");
+    size_t seq_len = 0;
+    size_t dim = 0;
+    get_seq_dim(sh, seq_len, dim, "hidden_states");
+    if (start_pos + count > seq_len) {
+        throw std::runtime_error("extract_hc_slice: range [" + std::to_string(start_pos) +
+                                 ", " + std::to_string(start_pos + count) +
+                                 ") out of bounds for shape " + sh.to_string());
     }
     const ov::element::Type etype = hc.get_element_type();
-    const size_t dim = sh[2];
     ov::Tensor out(etype, {1, count, dim});
     if (count == 0 || dim == 0) {
         return out;
     }
-    if (start_pos == 0 && count == sh[1]) {
-        hc.copy_to(out);
+    ov::Tensor hc_3d = as_3d_hc_view(hc);
+    if (start_pos == 0 && count == seq_len) {
+        hc_3d.copy_to(out);
         return out;
     }
-    ov::Tensor full_host(etype, sh);
-    hc.copy_to(full_host);
+    ov::Tensor full_host(etype, {1, seq_len, dim});
+    hc_3d.copy_to(full_host);
     const size_t elem_bytes = etype.size();
     const size_t offset_bytes = start_pos * dim * elem_bytes;
     const size_t copy_bytes = count * dim * elem_bytes;
@@ -159,28 +203,34 @@ ov::Tensor extract_hc_slice(const ov::Tensor& hc, size_t start_pos, size_t count
     return out;
 }
 
+void get_logits_seq_vocab(const ov::Shape& shape, size_t& out_seq, size_t& out_vocab) {
+    get_seq_dim(shape, out_seq, out_vocab, "logits");
+}
+
 ov::Tensor concat_hc_tensors(const ov::Tensor& a, const ov::Tensor& b) {
-    const ov::Shape& sa = a.get_shape();
-    const ov::Shape& sb = b.get_shape();
-    if (sa.size() != 3 || sb.size() != 3 || sa[0] != 1 || sb[0] != 1 || sa[2] != sb[2] ||
-        a.get_element_type() != b.get_element_type()) {
-        throw std::runtime_error("concat_hc_tensors: incompatible hidden_states tensors");
+    ov::Tensor a3 = as_3d_hc_view(a);
+    ov::Tensor b3 = as_3d_hc_view(b);
+    const ov::Shape& sa = a3.get_shape();
+    const ov::Shape& sb = b3.get_shape();
+    if (sa[2] != sb[2] || a3.get_element_type() != b3.get_element_type()) {
+        throw std::runtime_error("concat_hc_tensors: incompatible hidden_states tensors (" +
+                                 sa.to_string() + " vs " + sb.to_string() + ")");
     }
-    const ov::element::Type etype = a.get_element_type();
+    const ov::element::Type etype = a3.get_element_type();
     const size_t dim = sa[2];
     const size_t len_a = sa[1];
     const size_t len_b = sb[1];
     ov::Tensor out(etype, {1, len_a + len_b, dim});
-    const size_t bytes_a = a.get_byte_size();
-    const size_t bytes_b = b.get_byte_size();
+    const size_t bytes_a = a3.get_byte_size();
+    const size_t bytes_b = b3.get_byte_size();
     auto* dst = static_cast<uint8_t*>(out.data());
     if (bytes_a > 0) {
         ov::Tensor view_a(etype, sa, dst);
-        a.copy_to(view_a);
+        a3.copy_to(view_a);
     }
     if (bytes_b > 0) {
         ov::Tensor view_b(etype, sb, dst + bytes_a);
-        b.copy_to(view_b);
+        b3.copy_to(view_b);
     }
     return out;
 }
@@ -195,8 +245,14 @@ void compute_probs_from_logits(const ov::Tensor& logits_tensor,
                                float temperature,
                                float top_p,
                                std::vector<float>& probs) {
-    const ov::Shape& shape = logits_tensor.get_shape();
-    const size_t vocab_size = shape[2];
+    size_t seq_len = 0;
+    size_t vocab_size = 0;
+    get_logits_seq_vocab(logits_tensor.get_shape(), seq_len, vocab_size);
+    if (seq_idx >= seq_len || vocab_size == 0) {
+        throw std::runtime_error("Unexpected logits tensor shape " +
+                                 logits_tensor.get_shape().to_string() + " for seq_idx=" +
+                                 std::to_string(seq_idx));
+    }
     const size_t offset = seq_idx * vocab_size;
     const bool is_f16 = (logits_tensor.get_element_type() == ov::element::f16);
 
@@ -447,12 +503,53 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
         }
     }
 
+    if (config_.enable_paged_attention) {
+        try {
+            ov::pass::Manager pa_mgr;
+            pa_mgr.register_pass<ov::pass::SDPAToPagedAttention>();
+            pa_mgr.run_passes(llm_model);
+            if (llm_model->get_sinks().empty()) {
+                use_paged_attention_ = true;
+                llm_logits_name_ = pick_port_name(llm_model->outputs(), {"logits"}, 0);
+                if (use_mtp_) {
+                    llm_hc_hidden_name_ = pick_port_name(
+                        llm_model->outputs(), {mtp_info.llm_hc_output_name, "hc_hidden_states"}, 1);
+                }
+            } else {
+                std::cerr << "[Init] WARNING: SDPAToPagedAttention left "
+                          << llm_model->get_sinks().size()
+                          << " VariableState sink(s); falling back to stateful execution.\n";
+                llm_model = core_.read_model(model_dir / "openvino_language_model.xml");
+                if (use_mtp_) {
+                    mtp_model = core_.read_model(mtp_xml);
+                    mtp_info = prepare_mtp_models_in_memory(llm_model, mtp_model);
+                    llm_hc_hidden_name_ = mtp_info.llm_hc_output_name;
+                }
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[Init] WARNING: SDPAToPagedAttention failed (" << e.what()
+                      << "); falling back to stateful execution.\n";
+            use_paged_attention_ = false;
+            llm_model = core_.read_model(model_dir / "openvino_language_model.xml");
+            if (use_mtp_) {
+                mtp_model = core_.read_model(mtp_xml);
+                mtp_info = prepare_mtp_models_in_memory(llm_model, mtp_model);
+                llm_hc_hidden_name_ = mtp_info.llm_hc_output_name;
+            }
+        }
+    }
+
     const ov::element::Type kv_prec =
-        (config_.enable_prefix_cache || use_mtp_) ? ov::element::f16 : ov::element::u8;
-    const std::filesystem::path gpu_cache_dir = model_dir / "ov_gpu_cache";
+        use_paged_attention_
+            ? ov::element::u8
+            : ((config_.enable_prefix_cache || use_mtp_) ? ov::element::f16 : ov::element::u8);
+    const std::filesystem::path gpu_cache_dir =
+        model_dir / (use_paged_attention_ ? "ov_pa_gpu_cache" : "ov_gpu_cache");
     std::cout << "[Init] Compiling language model on " << config_.llm_device
               << " (KV_CACHE_PRECISION=" << kv_prec.to_string()
-              << ", prefix_cache=" << (config_.enable_prefix_cache ? "ON" : "OFF")
+              << ", paged_attention=" << (use_paged_attention_ ? "ON" : "OFF")
+              << ", prefix_cache="
+              << ((!use_paged_attention_ && config_.enable_prefix_cache) ? "ON" : "OFF")
               << ", mtp=" << (use_mtp_ ? "ON" : "OFF") << ")..." << std::endl;
 
     ov::AnyMap compile_props = {
@@ -466,43 +563,79 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
     auto llm_compiled = core_.compile_model(llm_model, config_.llm_device, compile_props);
     llm_req_ = llm_compiled.create_infer_request();
 
+    if (use_paged_attention_) {
+        pa_rt_.init(llm_compiled,
+                    llm_req_,
+                    config_.llm_device,
+                    config_.pa_num_gqa_blocks,
+                    config_.pa_num_la_slots);
+        pa_block_mgr_ = PagedBlockManager(
+            config_.pa_num_gqa_blocks, config_.pa_num_la_slots, pa_rt_.block_size());
+
+        const double gqa_mib =
+            static_cast<double>(pa_rt_.gqa_pool_bytes()) / (1024.0 * 1024.0);
+        const double la_mib =
+            static_cast<double>(pa_rt_.la_pool_bytes()) / (1024.0 * 1024.0);
+        const std::ios_base::fmtflags old_flags = std::cout.flags();
+        const std::streamsize old_prec = std::cout.precision();
+        std::cout << std::fixed << std::setprecision(1)
+                  << "[Init] PagedAttention ready (gqa_blocks=" << pa_block_mgr_.num_gqa_blocks()
+                  << ", block_size=" << pa_block_mgr_.block_size()
+                  << ", max_ctx=" << pa_block_mgr_.max_tokens()
+                  << ", gqa_pools=" << pa_rt_.gqa_pool_count() << " [" << gqa_mib << " MiB]"
+                  << ", la_slots=" << pa_block_mgr_.num_la_slots()
+                  << ", la_pools=" << pa_rt_.la_pool_count() << " [" << la_mib << " MiB]"
+                  << ", usm=" << (pa_rt_.use_remote_tensors() ? "yes" : "no") << ")."
+                  << std::endl;
+        std::cout.flags(old_flags);
+        std::cout.precision(old_prec);
+        for (size_t oi = 0; oi < llm_compiled.outputs().size(); ++oi) {
+            const auto& out_port = llm_compiled.outputs()[oi];
+            std::cout << "[Init] PagedAttention output[" << oi << "]: name=\""
+                      << out_port.get_any_name() << "\" type="
+                      << out_port.get_element_type().to_string()
+                      << " shape=" << out_port.get_partial_shape() << std::endl;
+        }
+    }
+
     if (use_mtp_) {
         const std::string mtp_dev =
             config_.mtp_device.empty() ? config_.llm_device : config_.mtp_device;
+        const std::filesystem::path mtp_cache_dir = model_dir / "ov_gpu_cache";
         ov::AnyMap mtp_props = {
             ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
             ov::hint::kv_cache_precision(ov::element::f16),
         };
         if (mtp_dev.rfind("GPU", 0) == 0) {
-            mtp_props.emplace(ov::cache_dir(gpu_cache_dir.string()));
+            mtp_props.emplace(ov::cache_dir(mtp_cache_dir.string()));
         }
         std::cout << "[Init] Compiling MTP draft model on " << mtp_dev << "..." << std::endl;
         auto mtp_compiled = core_.compile_model(mtp_model, mtp_dev, mtp_props);
         mtp_req_ = mtp_compiled.create_infer_request();
-
-        llm_state_meta_ = classify_model_variables(llm_model, llm_req_);
         mtp_state_meta_ = classify_model_variables(mtp_model, mtp_req_);
-        gdn_snap_bufs_.resize(llm_state_meta_.size());
-        kv_tmp_full_bufs_.resize(llm_state_meta_.size());
-        kv_tmp_sliced_bufs_.resize(llm_state_meta_.size());
 
-        size_t kv_cnt = 0;
-        size_t gdn_cnt = 0;
-        for (const auto& m : llm_state_meta_) {
-            if (m.is_kv_cache) {
-                ++kv_cnt;
-            } else {
-                ++gdn_cnt;
+        if (!use_paged_attention_) {
+            llm_state_meta_ = classify_model_variables(llm_model, llm_req_);
+            gdn_snap_bufs_.resize(llm_state_meta_.size());
+            kv_tmp_full_bufs_.resize(llm_state_meta_.size());
+            kv_tmp_sliced_bufs_.resize(llm_state_meta_.size());
+
+            size_t kv_cnt = 0;
+            size_t gdn_cnt = 0;
+            for (const auto& m : llm_state_meta_) {
+                if (m.is_kv_cache) {
+                    ++kv_cnt;
+                } else {
+                    ++gdn_cnt;
+                }
             }
-        }
-        std::cout << "[Init] MTP ready (device=" << mtp_dev
-                  << ", kv_states=" << kv_cnt
-                  << ", gdn_states=" << gdn_cnt
-                  << ", hc_dim=" << mtp_info.hc_hidden_dim
-                  << ", fused_lm_head=" << (mtp_info.fused_lm_head ? "yes" : "no") << ")."
-                  << std::endl;
+            std::cout << "[Init] MTP ready (device=" << mtp_dev
+                      << ", kv_states=" << kv_cnt
+                      << ", gdn_states=" << gdn_cnt
+                      << ", hc_dim=" << mtp_info.hc_hidden_dim
+                      << ", fused_lm_head=" << (mtp_info.fused_lm_head ? "yes" : "no") << ")."
+                      << std::endl;
 
-        {
             std::unordered_map<std::string, ov::op::util::VariableInfo> var_info_map;
             for (const auto& v : llm_model->get_variables()) {
                 if (v) {
@@ -542,6 +675,12 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
                 }
                 std::cout << "\"" << std::endl;
             }
+        } else {
+            std::cout << "[Init] MTP ready (device=" << mtp_dev
+                      << ", mode=paged_attention_zero_copy"
+                      << ", hc_dim=" << mtp_info.hc_hidden_dim
+                      << ", fused_lm_head=" << (mtp_info.fused_lm_head ? "yes" : "no") << ")."
+                      << std::endl;
         }
     }
 
@@ -871,6 +1010,71 @@ void Qwen4Engine::run_llm_step(const int64_t* token_ids,
     llm_req_.infer();
 }
 
+PagedBlockManager::LaStepPlan Qwen4Engine::run_llm_step_paged(size_t seq_len,
+                                                              size_t start_pos,
+                                                              bool capture_per_token_la,
+                                                              const EmbedOutputs& embeds) {
+    if (!pa_block_mgr_.ensure_gqa_blocks_for(start_pos + seq_len)) {
+        throw std::runtime_error(
+            "PagedAttention GQA block pool exhausted at total_tokens=" +
+            std::to_string(start_pos + seq_len) + " (max=" +
+            std::to_string(pa_block_mgr_.max_tokens()) +
+            "). Increase --pa-gqa-blocks or PA_NUM_GQA_BLOCKS.");
+    }
+
+    PagedBlockManager::LaStepPlan la_plan = pa_block_mgr_.prepare_la_step(capture_per_token_la);
+
+    const ov::Shape& emb_sh = embeds.inputs_embeds.get_shape();
+    const size_t emb_dim = emb_sh.back();
+    ov::Tensor flat_embeds(embeds.inputs_embeds.get_element_type(),
+                           {seq_len, emb_dim},
+                           const_cast<void*>(embeds.inputs_embeds.data()));
+    llm_req_.set_input_tensor(pa_rt_.inputs_embeds_port(), flat_embeds);
+
+    if (pa_rt_.has_pos_ids()) {
+        ov::Shape pos_shape;
+        if (pa_rt_.pos_ids_rank() == 1) {
+            pos_shape = {seq_len};
+        } else if (pa_rt_.pos_ids_rank() == 2) {
+            pos_shape = {pa_rt_.pos_ids_first_dim(), seq_len};
+        } else {
+            pos_shape = {pa_rt_.pos_ids_first_dim(), 1, seq_len};
+        }
+        ov::Tensor pos_tensor(ov::element::i64, pos_shape);
+        fill_pos_ids_tensor(pos_tensor,
+                            pa_rt_.pos_ids_rank(),
+                            pa_rt_.pos_ids_first_dim(),
+                            start_pos,
+                            seq_len);
+        llm_req_.set_input_tensor(pa_rt_.pos_ids_port(), pos_tensor);
+    }
+
+    if (pa_rt_.has_ngram_input()) {
+        const size_t ngram_dim =
+            (seq_len > 0) ? (embeds.ngram_embeds.get_size() / seq_len) : emb_dim;
+        ov::Shape ngram_shape;
+        if (pa_rt_.ngram_input_rank() == 4) {
+            ngram_shape = {seq_len, 1, 1, ngram_dim};
+        } else if (pa_rt_.ngram_input_rank() == 3) {
+            ngram_shape = {1, seq_len, ngram_dim};
+        } else {
+            ngram_shape = {seq_len, ngram_dim};
+        }
+        ov::Tensor ngram_view(embeds.ngram_embeds.get_element_type(),
+                              ngram_shape,
+                              const_cast<void*>(embeds.ngram_embeds.data()));
+        llm_req_.set_input_tensor(pa_rt_.ngram_port(), ngram_view);
+    }
+
+    pa_rt_.bind_step_metadata(llm_req_,
+                              seq_len,
+                              start_pos,
+                              pa_block_mgr_.active_gqa_blocks(),
+                              pa_rt_.has_la_inputs() ? &la_plan : nullptr);
+    llm_req_.infer();
+    return la_plan;
+}
+
 void Qwen4Engine::run_mtp_step(const ov::Tensor& hc_hidden,
                                const int64_t* shifted_ids,
                                size_t seq_len,
@@ -881,7 +1085,7 @@ void Qwen4Engine::run_mtp_step(const ov::Tensor& hc_hidden,
     }
 
     ov::Tensor shifted_embeds = run_text_embed_ids(shifted_ids, seq_len);
-    mtp_req_.set_tensor(mtp_in_hidden_name_, hc_hidden);
+    mtp_req_.set_tensor(mtp_in_hidden_name_, as_3d_hc_view(hc_hidden));
     mtp_req_.set_tensor(mtp_in_embeds_name_, shifted_embeds);
 
     if (mtp_has_input_ids_) {
@@ -970,11 +1174,14 @@ int64_t Qwen4Engine::sample_logits_tensor(const ov::Tensor& logits_tensor,
                                           float temperature,
                                           float top_p,
                                           std::vector<float>* out_probs) {
-    const ov::Shape& shape = logits_tensor.get_shape();
-    if (shape.size() != 3 || seq_idx >= shape[1] || shape[2] == 0) {
-        throw std::runtime_error("Unexpected logits tensor rank/shape");
+    size_t seq_len = 0;
+    size_t vocab_size = 0;
+    get_logits_seq_vocab(logits_tensor.get_shape(), seq_len, vocab_size);
+    if (seq_idx >= seq_len || vocab_size == 0) {
+        throw std::runtime_error("Unexpected logits tensor shape " +
+                                 logits_tensor.get_shape().to_string() + " for seq_idx=" +
+                                 std::to_string(seq_idx));
     }
-    const size_t vocab_size = shape[2];
     const size_t offset = seq_idx * vocab_size;
     const bool is_f16 = (logits_tensor.get_element_type() == ov::element::f16);
 
@@ -1042,11 +1249,14 @@ bool Qwen4Engine::verify_speculative_token(const ov::Tensor& target_logits,
 
 int64_t Qwen4Engine::sample_last_logits(float temperature, float top_p) {
     ov::Tensor logits_tensor = llm_req_.get_tensor(llm_logits_name_);
-    const ov::Shape& shape = logits_tensor.get_shape();
-    if (shape.size() != 3 || shape[1] == 0) {
-        throw std::runtime_error("Unexpected logits tensor rank/shape");
+    size_t seq_len = 0;
+    size_t vocab_size = 0;
+    get_logits_seq_vocab(logits_tensor.get_shape(), seq_len, vocab_size);
+    if (seq_len == 0 || vocab_size == 0) {
+        throw std::runtime_error("Unexpected logits tensor shape " +
+                                 logits_tensor.get_shape().to_string());
     }
-    return sample_logits_tensor(logits_tensor, shape[1] - 1, temperature, top_p);
+    return sample_logits_tensor(logits_tensor, seq_len - 1, temperature, top_p);
 }
 
 GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
@@ -1064,7 +1274,8 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
 
     // Detect Tier 1 system + tools prefix boundary S
     size_t tier1_end = 0;
-    if (config_.enable_prefix_cache && fp.system_prefix_char_end > 0) {
+    if (!use_paged_attention_ && config_.enable_prefix_cache &&
+        fp.system_prefix_char_end > 0) {
         std::vector<int64_t> sys_toks = tokenize_unlocked(fp.prompt.substr(0, fp.system_prefix_char_end));
         if (sys_toks.size() >= prefix_cache_.min_prefix_tokens() &&
             sys_toks.size() < prompt_len &&
@@ -1098,25 +1309,32 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     size_t mtp_state_len = 0;
     ov::Tensor last_hc_hidden;
 
-    if (const PrefixEntry* hit = prefix_cache_.find_longest_match(tokens)) {
-        cached_len = hit->token_ids.size();
-        HybridPrefixCache::restore_states(llm_req_, *hit);
-        const size_t copy_n = std::min(ngram_hist.size(), hit->ngram_history.size());
-        std::memcpy(ngram_hist.data(), hit->ngram_history.data(), copy_n * sizeof(int64_t));
-        state_token_count = cached_len;
+    if (!use_paged_attention_) {
+        if (const PrefixEntry* hit = prefix_cache_.find_longest_match(tokens)) {
+            cached_len = hit->token_ids.size();
+            HybridPrefixCache::restore_states(llm_req_, *hit);
+            const size_t copy_n = std::min(ngram_hist.size(), hit->ngram_history.size());
+            std::memcpy(ngram_hist.data(), hit->ngram_history.data(), copy_n * sizeof(int64_t));
+            state_token_count = cached_len;
 
-        if (req_use_mtp) {
-            if (hit->has_mtp_state && hit->last_hc_hidden && cached_len >= 1) {
-                HybridPrefixCache::restore_state_list(
-                    mtp_req_, hit->mtp_state_names, hit->mtp_state_tensors);
-                mtp_state_len = cached_len - 1;
-                last_hc_hidden = hit->last_hc_hidden;
-            } else {
-                req_use_mtp = false;
+            if (req_use_mtp) {
+                if (hit->has_mtp_state && hit->last_hc_hidden && cached_len >= 1) {
+                    HybridPrefixCache::restore_state_list(
+                        mtp_req_, hit->mtp_state_names, hit->mtp_state_tensors);
+                    mtp_state_len = cached_len - 1;
+                    last_hc_hidden = hit->last_hc_hidden;
+                } else {
+                    req_use_mtp = false;
+                }
+            }
+        } else {
+            llm_req_.reset_state();
+            if (req_use_mtp) {
+                mtp_req_.reset_state();
             }
         }
     } else {
-        llm_req_.reset_state();
+        pa_block_mgr_.reset();
         if (req_use_mtp) {
             mtp_req_.reset_state();
         }
@@ -1133,7 +1351,14 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         const auto t0 = std::chrono::steady_clock::now();
         EmbedOutputs embeds = run_embed_prefill(tokens.data() + begin_idx, slice_len, ngram_hist);
         const auto t1 = std::chrono::steady_clock::now();
-        run_llm_step(tokens.data() + begin_idx, slice_len, begin_idx, end_idx, embeds);
+        if (use_paged_attention_) {
+            PagedBlockManager::LaStepPlan la_plan =
+                run_llm_step_paged(slice_len, begin_idx, /*capture_per_token_la=*/false, embeds);
+            pa_block_mgr_.commit_la_slot(la_plan.write_slot_0);
+            pa_block_mgr_.commit_gqa_len(end_idx);
+        } else {
+            run_llm_step(tokens.data() + begin_idx, slice_len, begin_idx, end_idx, embeds);
+        }
         const auto t2 = std::chrono::steady_clock::now();
 
         embed_disk_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1142,7 +1367,8 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     };
 
     size_t tail_begin = cached_len;
-    if (config_.enable_prefix_cache && tier1_end > cached_len && tier1_end < prompt_len) {
+    if (!use_paged_attention_ && config_.enable_prefix_cache &&
+        tier1_end > cached_len && tier1_end < prompt_len) {
         prefill_range(cached_len, tier1_end);
 
         if (req_use_mtp && tier1_end >= 2) {
@@ -1214,9 +1440,11 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
 
     if (req_use_mtp) {
         ov::Tensor hc_tail = llm_req_.get_tensor(llm_hc_hidden_name_);
-        const size_t tail_len = hc_tail.get_shape()[1];
+        size_t tail_len = 0;
+        size_t hc_dim = 0;
+        get_seq_dim(hc_tail.get_shape(), tail_len, hc_dim, "hc_hidden_states");
         ov::Tensor prev_last_hc = last_hc_hidden;
-        if (config_.enable_prefix_cache) {
+        if (!use_paged_attention_ && config_.enable_prefix_cache) {
             last_hc_hidden = extract_hc_slice(hc_tail, tail_len - 1, 1);
         }
 
@@ -1379,19 +1607,26 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
 
         if (can_spec) {
             const size_t cur_pos = state_token_count;
-            const auto ts0 = std::chrono::steady_clock::now();
-            mtp_snap_bytes_last = snapshot_gdn_states();
-            const auto ts1 = std::chrono::steady_clock::now();
-            mtp_snap_ms += elapsed_ms(ts0, ts1);
+            if (!use_paged_attention_) {
+                const auto ts0 = std::chrono::steady_clock::now();
+                mtp_snap_bytes_last = snapshot_gdn_states();
+                const auto ts1 = std::chrono::steady_clock::now();
+                mtp_snap_ms += elapsed_ms(ts0, ts1);
+            }
             std::vector<int64_t> hist_snap = ngram_hist;
 
             const auto tl2_0 = std::chrono::steady_clock::now();
             EmbedOutputs ver_embeds = run_embed_verify_pair(next_tok, draft_tok, ngram_hist);
-            const int64_t pair_ids[2] = {next_tok, draft_tok};
-            run_llm_step(pair_ids, 2, cur_pos, cur_pos + 2, ver_embeds);
+            PagedBlockManager::LaStepPlan la_plan;
+            if (use_paged_attention_) {
+                la_plan = run_llm_step_paged(
+                    2, cur_pos, /*capture_per_token_la=*/true, ver_embeds);
+            } else {
+                const int64_t pair_ids[2] = {next_tok, draft_tok};
+                run_llm_step(pair_ids, 2, cur_pos, cur_pos + 2, ver_embeds);
+            }
             const auto tl2_1 = std::chrono::steady_clock::now();
             mtp_llm2_ms += elapsed_ms(tl2_0, tl2_1);
-            state_token_count = cur_pos + 2;
 
             ov::Tensor logits_pair = llm_req_.get_tensor(llm_logits_name_);
             int64_t verified_tok = 0;
@@ -1401,13 +1636,19 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             ++mtp_drafted_total_;
 
             if (accepted) {
+                if (use_paged_attention_) {
+                    pa_block_mgr_.commit_la_slot(la_plan.write_slot_1);
+                    pa_block_mgr_.commit_gqa_len(cur_pos + 2);
+                }
+                state_token_count = cur_pos + 2;
+
                 ++result.mtp_accepted;
                 ++mtp_accepted_total_;
 
                 const int64_t bonus_tok =
                     sample_logits_tensor(logits_pair, 1, req.temperature, req.top_p);
                 ov::Tensor hc_pair = llm_req_.get_tensor(llm_hc_hidden_name_);
-                if (config_.enable_prefix_cache) {
+                if (!use_paged_attention_ && config_.enable_prefix_cache) {
                     last_hc_hidden = extract_hc_slice(hc_pair, 1, 1);
                 }
 
@@ -1416,7 +1657,42 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
                     done = emit_token(bonus_tok);
                 }
                 finish_pair_draft(hc_pair, cur_pos, verified_tok, bonus_tok);
+            } else if (use_paged_attention_) {
+                // Zero-copy O(1) rollback: select post-token-0 LA slot and shrink GQA blocks
+                pa_block_mgr_.commit_la_slot(la_plan.write_slot_0);
+                pa_block_mgr_.rollback_gqa_to(cur_pos + 1);
+                state_token_count = cur_pos + 1;
+
+                if (!ngram_hist.empty()) {
+                    for (size_t i = 0; i + 1 < ngram_hist.size(); ++i) {
+                        ngram_hist[i] = hist_snap[i + 1];
+                    }
+                    ngram_hist.back() = next_tok;
+                }
+
+                done = emit_token(verified_tok);
+                if (!done) {
+                    ov::Tensor hc_0 =
+                        extract_hc_slice(llm_req_.get_tensor(llm_hc_hidden_name_), 0, 1);
+                    const auto td0 = std::chrono::steady_clock::now();
+                    run_mtp_step(hc_0, &verified_tok, 1, cur_pos, cur_pos + 1);
+                    mtp_state_len = cur_pos + 1;
+                    draft_tok = sample_logits_tensor(
+                        mtp_req_.get_tensor(mtp_out_logits_name_),
+                        0,
+                        req.temperature,
+                        req.top_p,
+                        (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+                    const auto td1 = std::chrono::steady_clock::now();
+                    mtp_draft_ms += elapsed_ms(td0, td1);
+                    ++mtp_draft_calls;
+                    has_draft = true;
+                    next_tok = verified_tok;
+                } else {
+                    has_draft = false;
+                }
             } else {
+                state_token_count = cur_pos + 2;
                 done = emit_token(verified_tok);
                 if (done) {
                     if (!aborted && config_.enable_prefix_cache &&
@@ -1467,7 +1743,14 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         } else {
             const size_t cur_pos = state_token_count;
             EmbedOutputs dec_embeds = run_embed_decode_step(next_tok, ngram_hist);
-            run_llm_step(&next_tok, 1, cur_pos, cur_pos + 1, dec_embeds);
+            if (use_paged_attention_) {
+                PagedBlockManager::LaStepPlan la_plan = run_llm_step_paged(
+                    1, cur_pos, /*capture_per_token_la=*/false, dec_embeds);
+                pa_block_mgr_.commit_la_slot(la_plan.write_slot_0);
+                pa_block_mgr_.commit_gqa_len(cur_pos + 1);
+            } else {
+                run_llm_step(&next_tok, 1, cur_pos, cur_pos + 1, dec_embeds);
+            }
             state_token_count = cur_pos + 1;
 
             const int64_t sampled = sample_logits_tensor(
@@ -1476,7 +1759,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             ov::Tensor hc_1;
             if (req_use_mtp) {
                 hc_1 = llm_req_.get_tensor(llm_hc_hidden_name_);
-                if (config_.enable_prefix_cache) {
+                if (!use_paged_attention_ && config_.enable_prefix_cache) {
                     last_hc_hidden = extract_hc_slice(hc_1, 0, 1);
                 }
             }
@@ -1523,7 +1806,7 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     }
 
     // Capture rolling Tier 2 session checkpoint at exact processed token boundary
-    if (!aborted && config_.enable_prefix_cache &&
+    if (!use_paged_attention_ && !aborted && config_.enable_prefix_cache &&
         state_token_count >= prefix_cache_.min_prefix_tokens() &&
         state_token_count > cached_len &&
         state_token_count != tier1_end) {

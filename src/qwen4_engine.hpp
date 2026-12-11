@@ -15,6 +15,7 @@
 #include "chat_template.hpp"
 #include "ngram_direct_io.hpp"
 #include "openvino/openvino.hpp"
+#include "paged_attention.hpp"
 #include "prefix_cache.hpp"
 #include "xml_meta.hpp"
 
@@ -27,6 +28,9 @@ struct EngineConfig {
     std::string mtp_device;
     std::string tokenizers_ext_path;
     bool enable_mtp = true;
+    bool enable_paged_attention = true;
+    size_t pa_num_gqa_blocks = PagedBlockManager::DEFAULT_NUM_GQA_BLOCKS;
+    size_t pa_num_la_slots = PagedBlockManager::DEFAULT_NUM_LA_SLOTS;
     bool enable_prefix_cache = true;
     size_t max_prefix_cache_mb = 1024;
     size_t min_prefix_tokens = 64;
@@ -120,6 +124,10 @@ public:
         return use_mtp_;
     }
 
+    bool paged_attention_enabled() const {
+        return use_paged_attention_;
+    }
+
     uint64_t mtp_accepted_total() const {
         std::lock_guard<std::mutex> lock(engine_mutex_);
         return mtp_accepted_total_;
@@ -159,6 +167,11 @@ private:
                       size_t start_pos,
                       size_t total_seq_len,
                       const EmbedOutputs& embeds);
+
+    PagedBlockManager::LaStepPlan run_llm_step_paged(size_t seq_len,
+                                                     size_t start_pos,
+                                                     bool capture_per_token_la,
+                                                     const EmbedOutputs& embeds);
 
     void run_mtp_step(const ov::Tensor& hc_hidden,
                       const int64_t* shifted_ids,
@@ -286,6 +299,11 @@ private:
     int64_t im_end_token_id_ = -1;
     uint64_t mtp_accepted_total_ = 0;
     uint64_t mtp_drafted_total_ = 0;
+
+    // PagedAttention + Linear-Attention ring runtime
+    bool use_paged_attention_ = false;
+    PagedAttentionRuntime pa_rt_;
+    PagedBlockManager pa_block_mgr_;
 };
 
 }  // namespace qwen4
