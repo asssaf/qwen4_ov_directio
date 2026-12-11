@@ -343,6 +343,21 @@ ov::Output<ov::Node> clone_constant_subgraph(
     auto cloned = src_node->clone_with_new_inputs(cloned_inputs);
     cloned->set_friendly_name(src_node->get_friendly_name() + "_mtp");
     ov::copy_runtime_info(src_node, cloned);
+    // Do not leak source model WeightlessCacheAttribute offsets into the cloned MTP model
+    {
+        auto& rt = cloned->get_rt_info();
+        for (auto it = rt.begin(); it != rt.end();) {
+            std::string key_low = it->first;
+            std::transform(key_low.begin(), key_low.end(), key_low.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (key_low.find("weightless") != std::string::npos) {
+                it = rt.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     ov::copy_output_runtime_info(src_node->outputs(), cloned->outputs());
 
     memo.emplace(raw, cloned);
@@ -653,6 +668,8 @@ bool slice_llm_lm_head_in_memory(const std::shared_ptr<ov::Model>& llm_model,
     return true;
 }
 
+std::string normalize_gpu_cache_mode(const std::string& raw);
+
 bool run_mtp_self_test() {
     auto check = [](bool cond, const std::string& msg) -> bool {
         if (!cond) {
@@ -700,6 +717,7 @@ bool run_mtp_self_test() {
         auto weight_const = ov::op::v0::Constant::create(
             ov::element::u8, ov::Shape{vocab_size, hidden_dim}, weight_u8);
         weight_const->set_friendly_name("lm_head_weight_u8");
+        weight_const->get_rt_info()["WeightlessCacheAttribute"] = "synth_offset_1234";
         auto weight_conv = std::make_shared<ov::op::v0::Convert>(weight_const, ov::element::f32);
         weight_conv->set_friendly_name("lm_head_weight_decompress");
         weight_conv->get_rt_info()["decompression"] = true;
@@ -755,16 +773,31 @@ bool run_mtp_self_test() {
             return false;
         }
 
-        // Verify rt_info["decompression"] was preserved on the cloned weight Convert node
+        // Verify rt_info["decompression"] was preserved and weightless attrs were stripped on cloned nodes
         bool found_cloned_decomp = false;
+        bool cloned_has_weightless = false;
         for (const auto& op : mtp_model->get_ops()) {
             if (op->get_friendly_name() == "lm_head_weight_decompress_mtp") {
                 const auto& rt = op->get_rt_info();
                 auto it = rt.find("decompression");
                 found_cloned_decomp = (it != rt.end() && it->second.as<bool>());
             }
+            if (op->get_friendly_name() == "lm_head_weight_u8_mtp") {
+                for (const auto& kv : op->get_rt_info()) {
+                    std::string k = kv.first;
+                    std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                    if (k.find("weightless") != std::string::npos) {
+                        cloned_has_weightless = true;
+                    }
+                }
+            }
         }
-        if (!check(found_cloned_decomp, "Cloned lm_head Convert preserved NNCF decompression rt_info")) {
+        const bool llm_kept_weightless =
+            weight_const->get_rt_info().count("WeightlessCacheAttribute") > 0;
+        if (!check(found_cloned_decomp && llm_kept_weightless && !cloned_has_weightless,
+                   "Cloned lm_head preserved NNCF decompression rt_info and stripped weightless attrs")) {
             return false;
         }
 
@@ -1061,6 +1094,31 @@ bool run_mtp_self_test() {
                        restored_mtp_states[0].get_state().get_shape() ==
                            entry.mtp_state_tensors[0].get_shape(),
                    "PrefixCache capture_states + restore_state_list preserved LLM and MTP states")) {
+            return false;
+        }
+
+        // -----------------------------------------------------------------
+        // Test 4: GPU cache mode normalization
+        // -----------------------------------------------------------------
+        bool cache_mode_ok =
+            (normalize_gpu_cache_mode("") == "size" &&
+             normalize_gpu_cache_mode("size") == "size" &&
+             normalize_gpu_cache_mode("OPTIMIZE_SIZE") == "size" &&
+             normalize_gpu_cache_mode("weightless") == "size" &&
+             normalize_gpu_cache_mode(" Speed ") == "speed" &&
+             normalize_gpu_cache_mode("optimize_speed") == "speed" &&
+             normalize_gpu_cache_mode("full") == "speed" &&
+             normalize_gpu_cache_mode("OFF") == "off" &&
+             normalize_gpu_cache_mode("none") == "off" &&
+             normalize_gpu_cache_mode("0") == "off");
+        bool invalid_threw = false;
+        try {
+            normalize_gpu_cache_mode("bogus");
+        } catch (const std::invalid_argument&) {
+            invalid_threw = true;
+        }
+        if (!check(cache_mode_ok && invalid_threw,
+                   "normalize_gpu_cache_mode parses size/speed/off and rejects invalid values")) {
             return false;
         }
 

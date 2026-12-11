@@ -109,6 +109,7 @@ void print_usage(const char* prog) {
               << "  --no-prefix-cache        Disable hybrid KV/recurrent prefix cache (uses u8 KV cache)\n"
               << "  --prefix-cache-mb MB     Max prefix cache memory in MiB (env: MAX_PREFIX_CACHE_MB, default: 1024)\n"
               << "  --prefill-chunk-size N   Max tokens per prefill chunk, 0 disables (env: PREFILL_CHUNK_SIZE, default: 2048)\n"
+              << "  --gpu-cache-mode MODE    OpenVINO GPU cache mode: size|speed|off (env: GPU_CACHE_MODE, default: size)\n"
               << "  --reasoning-effort LVL   Default reasoning effort: xhigh|high|low|off (env: REASONING_EFFORT, default: high)\n"
               << "  --verify-ngram [ROW]     Verify O_DIRECT + AVX2 n-gram read on row 0 and ROW (default: 12345)\n"
               << "  --test-chat-template     Run built-in ChatML & XML tool-call self-test (no model needed)\n"
@@ -142,6 +143,7 @@ int main(int argc, char** argv) {
     cfg.enable_prefix_cache = env_bool("ENABLE_PREFIX_CACHE", true);
     cfg.max_prefix_cache_mb = static_cast<size_t>(std::max(0, env_int("MAX_PREFIX_CACHE_MB", 1024)));
     cfg.prefill_chunk_size = static_cast<size_t>(std::max(0, env_int("PREFILL_CHUNK_SIZE", 2048)));
+    cfg.gpu_cache_mode = env_str("GPU_CACHE_MODE", "size");
     cfg.default_reasoning_effort = env_str("REASONING_EFFORT", "high");
 
     std::string host = env_str("HOST", "0.0.0.0");
@@ -196,6 +198,8 @@ int main(int argc, char** argv) {
             cfg.max_prefix_cache_mb = static_cast<size_t>(std::max(0, std::stoi(argv[++i])));
         } else if (arg == "--prefill-chunk-size" && i + 1 < argc) {
             cfg.prefill_chunk_size = static_cast<size_t>(std::max(0, std::stoi(argv[++i])));
+        } else if (arg == "--gpu-cache-mode" && i + 1 < argc) {
+            cfg.gpu_cache_mode = argv[++i];
         } else if (arg == "--reasoning-effort" && i + 1 < argc) {
             cfg.default_reasoning_effort = argv[++i];
         } else if (arg == "--verify-ngram") {
@@ -243,6 +247,13 @@ int main(int argc, char** argv) {
 
     if (run_pa_test) {
         return run_paged_attention_self_test();
+    }
+
+    try {
+        cfg.gpu_cache_mode = qwen4::normalize_gpu_cache_mode(cfg.gpu_cache_mode);
+    } catch (const std::exception& e) {
+        std::cerr << "[Fatal] " << e.what() << "\n";
+        return 1;
     }
 
     if (run_verify_ngram) {
@@ -324,6 +335,7 @@ int main(int argc, char** argv) {
             {"model_id", engine->config().model_id},
             {"mtp_enabled", engine->mtp_enabled()},
             {"paged_attention_enabled", engine->paged_attention_enabled()},
+            {"gpu_cache_mode", engine->config().gpu_cache_mode},
             {"pa_gqa_blocks", engine->pa_gqa_blocks()},
             {"pa_max_gqa_blocks", engine->pa_max_gqa_blocks()},
             {"pa_max_context_tokens", engine->pa_max_context_tokens()},

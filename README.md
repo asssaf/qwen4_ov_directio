@@ -83,7 +83,7 @@ huggingface-cli download OpenVINO/Qwen4-35B-A3B-int4-ov --local-dir Qwen4-35B-A3
 ./build/qwen4-ov-cpp
 ```
 
-*(Note: The first launch compiles OpenVINO GPU shaders into `Qwen4-35B-A3B-int4-ov/ov_gpu_cache`, which takes ~1–2 minutes. Subsequent startups take a few seconds.)*
+*(Note: The first launch compiles OpenVINO GPU shaders into `Qwen4-35B-A3B-int4-ov/ov_pa_gpu_cache` (or `ov_gpu_cache` with `--no-paged-attention`), which takes ~1–2 minutes. By default `GPU_CACHE_MODE=size` writes a weightless cache (~tens of MB) referencing the `.bin` weights; set `GPU_CACHE_MODE=speed` for a weightful blob (~17 GB) with the fastest cold reload.)*
 
 ---
 
@@ -142,6 +142,7 @@ docker run --rm -it \
 | `PA_NUM_GQA_BLOCKS` | `512` | Initial physical GQA KV blocks allocated (`block_size=16`, `512 × 16 = 8192` tokens); auto-grows on demand up to `PA_MAX_GQA_BLOCKS` |
 | `PA_MAX_GQA_BLOCKS` | `8192` | Maximum physical GQA KV blocks for on-demand auto-growth (`block_size=16`, `8192 × 16 = 131072` max context tokens; set equal to `PA_NUM_GQA_BLOCKS` to disable growth) |
 | `PREFILL_CHUNK_SIZE` | `2048` | Maximum tokens processed per prefill chunk to bound peak GPU activation memory on long prompts; `0` disables chunking |
+| `GPU_CACHE_MODE` | `size` | OpenVINO GPU disk cache mode: `size` (weightless cache referencing `.bin` weights, ~tens of MB), `speed` (weightful compiled blob, fastest restart, ~17 GB), or `off` (disable GPU disk cache) |
 | `REASONING_EFFORT` | `high` | Default reasoning effort level (`xhigh`, `high`, `low`, or `off`) |
 | `PA_NUM_LA_SLOTS` | `8` | Bounded physical slot ring for GatedDeltaNet linear-attention state checkpoints (slot `0` reserved zeroed; minimum `4`) |
 | `MTP_DEVICE` | *(same as `LLM_DEVICE`)* | Target OpenVINO device for `openvino_mtp_model.xml` |
