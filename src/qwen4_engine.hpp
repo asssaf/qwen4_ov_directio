@@ -35,6 +35,7 @@ struct EngineConfig {
     bool enable_prefix_cache = true;
     size_t max_prefix_cache_mb = 1024;
     size_t min_prefix_tokens = 64;
+    size_t prefill_chunk_size = 2048;
 };
 
 struct GenerationRequest {

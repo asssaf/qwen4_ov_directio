@@ -1,4 +1,5 @@
 #include "paged_attention.hpp"
+#include "xml_meta.hpp"
 
 #include <openvino/op/assign.hpp>
 #include <openvino/op/broadcast.hpp>
@@ -1585,6 +1586,148 @@ int run_paged_attention_self_test() {
             }
             if (!check(max_diff_restore < 1e-5f,
                        "post-growth pinned prefix restore + delta matches baseline logits")) {
+                return 1;
+            }
+        }
+
+        // 7. Post-SDPAToPagedAttention lm_head tail slicing & chunked prefill parity
+        {
+            auto model_sliced = build_synthetic_sdpa_model(/*num_heads=*/2, /*head_dim=*/16);
+            ov::pass::Manager pa_mgr;
+            pa_mgr.register_pass<ov::pass::SDPAToPagedAttention>();
+            pa_mgr.run_passes(model_sliced);
+            if (!check(model_sliced->get_sinks().empty() &&
+                           qwen4::slice_llm_lm_head_in_memory(model_sliced, /*max_tail_tokens=*/2),
+                       "slice_llm_lm_head_in_memory succeeds after SDPAToPagedAttention")) {
+                return 1;
+            }
+
+            auto compiled_sliced = core.compile_model(model_sliced, "CPU");
+            auto req_sliced = compiled_sliced.create_infer_request();
+            PagedAttentionRuntime rt_sliced;
+            rt_sliced.init(compiled_sliced, req_sliced, "CPU", /*num_gqa_blocks=*/16, /*num_la_slots=*/8);
+
+            auto get_rows_and_vocab = [](const ov::Shape& sh, size_t& out_rows, size_t& out_vocab) {
+                if (sh.size() == 2) {
+                    out_rows = sh[0];
+                    out_vocab = sh[1];
+                } else if (sh.size() == 3 && sh[0] == 1) {
+                    out_rows = sh[1];
+                    out_vocab = sh[2];
+                } else if (sh.size() == 3 && sh[1] == 1) {
+                    out_rows = sh[0];
+                    out_vocab = sh[2];
+                } else {
+                    throw std::runtime_error("Unexpected logits shape in PA test: " + sh.to_string());
+                }
+            };
+
+            auto run_raw = [&](ov::InferRequest& target_req,
+                               const PagedAttentionRuntime& target_rt,
+                               PagedBlockManager& target_pm,
+                               const std::vector<int64_t>& ids_vec,
+                               size_t past_len,
+                               size_t& out_rows) {
+                const size_t n = ids_vec.size();
+                if (!target_pm.ensure_gqa_blocks_for(past_len + n)) {
+                    throw std::runtime_error("PA sliced test OOM");
+                }
+                ov::Tensor ids(ov::element::i64, {n});
+                std::memcpy(ids.data<int64_t>(), ids_vec.data(), n * sizeof(int64_t));
+                target_req.set_input_tensor(target_rt.input_ids_port(), ids);
+                if (target_rt.has_pos_ids()) {
+                    const ov::Shape pos_shape =
+                        (target_rt.pos_ids_rank() >= 2)
+                            ? ov::Shape{target_rt.pos_ids_first_dim(), n}
+                            : ov::Shape{n};
+                    ov::Tensor pos(ov::element::i64, pos_shape);
+                    int64_t* p = pos.data<int64_t>();
+                    const size_t planes = (pos_shape.size() >= 2) ? pos_shape[0] : 1;
+                    for (size_t pl = 0; pl < planes; ++pl) {
+                        for (size_t i = 0; i < n; ++i) {
+                            p[pl * n + i] = static_cast<int64_t>(past_len + i);
+                        }
+                    }
+                    target_req.set_input_tensor(target_rt.pos_ids_port(), pos);
+                }
+                target_rt.bind_step_metadata(
+                    target_req, n, past_len, target_pm.active_gqa_blocks(), nullptr);
+                target_req.infer();
+                target_pm.commit_gqa_len(past_len + n);
+                auto l = target_req.get_output_tensor(0);
+                size_t vocab = 0;
+                get_rows_and_vocab(l.get_shape(), out_rows, vocab);
+                std::vector<float> vals(out_rows * vocab);
+                std::memcpy(vals.data(), l.data<const float>(), out_rows * vocab * sizeof(float));
+                return vals;
+            };
+
+            PagedBlockManager pm_unsliced(16, 8, rt.block_size());
+            PagedBlockManager pm_sliced(16, 8, rt_sliced.block_size());
+
+            const std::vector<int64_t> pp8 = {3, 7, 11, 15, 19, 23, 27, 31};
+            size_t base_rows = 0;
+            size_t sliced_rows = 0;
+            std::vector<float> base_pp = run_raw(req, rt, pm_unsliced, pp8, 0, base_rows);
+            std::vector<float> sliced_pp = run_raw(req_sliced, rt_sliced, pm_sliced, pp8, 0, sliced_rows);
+
+            float pp_diff = 0.0f;
+            if (base_rows == 8 && sliced_rows == 2) {
+                for (size_t k = 0; k < 64; ++k) {
+                    pp_diff = std::max(
+                        pp_diff, std::fabs(base_pp[7 * 64 + k] - sliced_pp[1 * 64 + k]));
+                }
+            }
+            if (!check(base_rows == 8 && sliced_rows == 2 && pp_diff < 1e-5f,
+                       "PA sliced lm_head emits 2 rows for pp=8 and matches last-token baseline")) {
+                return 1;
+            }
+
+            const std::vector<int64_t> step2 = {35, 39};
+            std::vector<float> base_s2 = run_raw(req, rt, pm_unsliced, step2, 8, base_rows);
+            std::vector<float> sliced_s2 = run_raw(req_sliced, rt_sliced, pm_sliced, step2, 8, sliced_rows);
+            float s2_diff = 0.0f;
+            if (base_rows == 2 && sliced_rows == 2) {
+                for (size_t k = 0; k < 2 * 64; ++k) {
+                    s2_diff = std::max(s2_diff, std::fabs(base_s2[k] - sliced_s2[k]));
+                }
+            }
+            if (!check(base_rows == 2 && sliced_rows == 2 && s2_diff < 1e-5f,
+                       "PA sliced lm_head matches baseline for seq_len=2")) {
+                return 1;
+            }
+
+            const std::vector<int64_t> step1 = {43};
+            std::vector<float> base_s1 = run_raw(req, rt, pm_unsliced, step1, 10, base_rows);
+            std::vector<float> sliced_s1 = run_raw(req_sliced, rt_sliced, pm_sliced, step1, 10, sliced_rows);
+            float s1_diff = 0.0f;
+            if (base_rows == 1 && sliced_rows == 1) {
+                for (size_t k = 0; k < 64; ++k) {
+                    s1_diff = std::max(s1_diff, std::fabs(base_s1[k] - sliced_s1[k]));
+                }
+            }
+            if (!check(base_rows == 1 && sliced_rows == 1 && s1_diff < 1e-5f,
+                       "PA sliced lm_head matches baseline for seq_len=1")) {
+                return 1;
+            }
+
+            // Chunked prefill parity (two 4-token chunks vs single 8-token baseline)
+            pm_sliced.reset();
+            const std::vector<int64_t> c1(pp8.begin(), pp8.begin() + 4);
+            const std::vector<int64_t> c2(pp8.begin() + 4, pp8.end());
+            size_t c1_rows = 0;
+            size_t c2_rows = 0;
+            (void)run_raw(req_sliced, rt_sliced, pm_sliced, c1, 0, c1_rows);
+            std::vector<float> chunked_pp = run_raw(req_sliced, rt_sliced, pm_sliced, c2, 4, c2_rows);
+            float chunk_diff = 0.0f;
+            if (c2_rows == 2) {
+                for (size_t k = 0; k < 64; ++k) {
+                    chunk_diff = std::max(
+                        chunk_diff, std::fabs(base_pp[7 * 64 + k] - chunked_pp[1 * 64 + k]));
+                }
+            }
+            if (!check(c1_rows == 2 && c2_rows == 2 && chunk_diff < 1e-5f,
+                       "PA chunked prefill (4+4) matches 1-shot pp=8 baseline logits")) {
                 return 1;
             }
         }

@@ -194,11 +194,15 @@ ov::Tensor extract_hc_slice(const ov::Tensor& hc, size_t start_pos, size_t count
         hc_3d.copy_to(out);
         return out;
     }
-    ov::Tensor full_host(etype, {1, seq_len, dim});
-    hc_3d.copy_to(full_host);
     const size_t elem_bytes = etype.size();
     const size_t offset_bytes = start_pos * dim * elem_bytes;
     const size_t copy_bytes = count * dim * elem_bytes;
+    if (!hc.is<ov::RemoteTensor>()) {
+        std::memcpy(out.data(), static_cast<const uint8_t*>(hc.data()) + offset_bytes, copy_bytes);
+        return out;
+    }
+    ov::Tensor full_host(etype, {1, seq_len, dim});
+    hc_3d.copy_to(full_host);
     std::memcpy(out.data(), static_cast<const uint8_t*>(full_host.data()) + offset_bytes, copy_bytes);
     return out;
 }
@@ -539,6 +543,9 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
         }
     }
 
+    const size_t lm_head_max_tail = use_mtp_ ? 2 : 1;
+    const bool sliced_lm_head = slice_llm_lm_head_in_memory(llm_model, lm_head_max_tail);
+
     const ov::element::Type kv_prec =
         use_paged_attention_
             ? ov::element::u8
@@ -549,7 +556,9 @@ Qwen4Engine::Qwen4Engine(EngineConfig config)
               << " (KV_CACHE_PRECISION=" << kv_prec.to_string()
               << ", paged_attention=" << (use_paged_attention_ ? "ON" : "OFF")
               << ", prefix_cache=" << (config_.enable_prefix_cache ? "ON" : "OFF")
-              << ", mtp=" << (use_mtp_ ? "ON" : "OFF") << ")..." << std::endl;
+              << ", mtp=" << (use_mtp_ ? "ON" : "OFF")
+              << ", lm_head_tail=" << (sliced_lm_head ? std::to_string(lm_head_max_tail) : "full")
+              << ", prefill_chunk=" << config_.prefill_chunk_size << ")..." << std::endl;
 
     ov::AnyMap compile_props = {
         ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
@@ -1452,59 +1461,88 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
         }
     }
 
+    auto elapsed_ms = [](const std::chrono::steady_clock::time_point& a,
+                         const std::chrono::steady_clock::time_point& b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
     double embed_disk_ms = 0.0;
     double gpu_prefill_ms = 0.0;
+    double mtp_prefill_ms = 0.0;
+
+    if (use_paged_attention_) {
+        const size_t bsz = pa_block_mgr_.block_size();
+        const size_t prompt_blocks = (prompt_len + bsz - 1) / bsz;
+        if (prompt_blocks > config_.pa_max_gqa_blocks) {
+            throw std::runtime_error(
+                "PagedAttention GQA block pool limit exceeded at total_tokens=" +
+                std::to_string(prompt_len) + " (max=" +
+                std::to_string(config_.pa_max_gqa_blocks * bsz) +
+                "). Increase --pa-max-gqa-blocks or PA_MAX_GQA_BLOCKS.");
+        }
+        if (prompt_blocks > pa_block_mgr_.num_gqa_blocks()) {
+            grow_pa_gqa_pool(prompt_blocks);
+        }
+    }
 
     auto prefill_range = [&](size_t begin_idx, size_t end_idx) {
         if (end_idx <= begin_idx) {
             return;
         }
-        const size_t slice_len = end_idx - begin_idx;
-        const auto t0 = std::chrono::steady_clock::now();
-        EmbedOutputs embeds = run_embed_prefill(tokens.data() + begin_idx, slice_len, ngram_hist);
-        const auto t1 = std::chrono::steady_clock::now();
-        if (use_paged_attention_) {
-            PagedBlockManager::LaStepPlan la_plan =
-                run_llm_step_paged(slice_len, begin_idx, /*capture_per_token_la=*/false, embeds);
-            pa_block_mgr_.commit_la_slot(la_plan.write_slot_0);
-            pa_block_mgr_.commit_gqa_len(end_idx);
-        } else {
-            run_llm_step(tokens.data() + begin_idx, slice_len, begin_idx, end_idx, embeds);
-        }
-        const auto t2 = std::chrono::steady_clock::now();
+        const size_t chunk_cap =
+            (config_.prefill_chunk_size > 0) ? config_.prefill_chunk_size : (end_idx - begin_idx);
+        for (size_t c_begin = begin_idx; c_begin < end_idx; c_begin += chunk_cap) {
+            const size_t c_end = std::min(end_idx, c_begin + chunk_cap);
+            const size_t c_len = c_end - c_begin;
 
-        embed_disk_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        gpu_prefill_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        state_token_count = end_idx;
+            const auto t0 = std::chrono::steady_clock::now();
+            EmbedOutputs embeds = run_embed_prefill(tokens.data() + c_begin, c_len, ngram_hist);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (use_paged_attention_) {
+                PagedBlockManager::LaStepPlan la_plan =
+                    run_llm_step_paged(c_len, c_begin, /*capture_per_token_la=*/false, embeds);
+                pa_block_mgr_.commit_la_slot(la_plan.write_slot_0);
+                pa_block_mgr_.commit_gqa_len(c_end);
+            } else {
+                run_llm_step(tokens.data() + c_begin, c_len, c_begin, c_end, embeds);
+            }
+            const auto t2 = std::chrono::steady_clock::now();
+
+            embed_disk_ms += elapsed_ms(t0, t1);
+            gpu_prefill_ms += elapsed_ms(t1, t2);
+            state_token_count = c_end;
+
+            if (req_use_mtp) {
+                ov::Tensor hc_chunk = llm_req_.get_tensor(llm_hc_hidden_name_);
+                ov::Tensor chunk_last_hc = extract_hc_slice(hc_chunk, c_len - 1, 1);
+
+                const auto tm0 = std::chrono::steady_clock::now();
+                if (c_begin == 0) {
+                    if (c_len >= 2) {
+                        ov::Tensor hc_for_mtp = extract_hc_slice(hc_chunk, 0, c_len - 1);
+                        run_mtp_step(
+                            hc_for_mtp, tokens.data() + 1, c_len - 1, 0, c_len - 1);
+                        mtp_state_len = c_len - 1;
+                    }
+                } else if (mtp_state_len == c_begin - 1 && last_hc_hidden) {
+                    ov::Tensor hc_for_mtp =
+                        (c_len == 1)
+                            ? last_hc_hidden
+                            : concat_hc_tensors(last_hc_hidden,
+                                                extract_hc_slice(hc_chunk, 0, c_len - 1));
+                    run_mtp_step(
+                        hc_for_mtp, tokens.data() + c_begin, c_len, c_begin - 1, c_end - 1);
+                    mtp_state_len = c_end - 1;
+                }
+                const auto tm1 = std::chrono::steady_clock::now();
+                mtp_prefill_ms += elapsed_ms(tm0, tm1);
+                last_hc_hidden = std::move(chunk_last_hc);
+            }
+        }
     };
 
-    size_t tail_begin = cached_len;
     if (config_.enable_prefix_cache && tier1_end > cached_len && tier1_end < prompt_len) {
         prefill_range(cached_len, tier1_end);
-
-        if (req_use_mtp && tier1_end >= 2) {
-            ov::Tensor hc_t1 = llm_req_.get_tensor(llm_hc_hidden_name_);
-            const size_t slice_len = tier1_end - cached_len;
-            ov::Tensor t1_last_hc = extract_hc_slice(hc_t1, slice_len - 1, 1);
-
-            if (cached_len == 0) {
-                ov::Tensor hc_for_mtp = extract_hc_slice(hc_t1, 0, tier1_end - 1);
-                run_mtp_step(hc_for_mtp, tokens.data() + 1, tier1_end - 1, 0, tier1_end - 1);
-                mtp_state_len = tier1_end - 1;
-            } else if (mtp_state_len == cached_len - 1 && last_hc_hidden) {
-                ov::Tensor hc_for_mtp =
-                    (slice_len == 1)
-                        ? last_hc_hidden
-                        : concat_hc_tensors(last_hc_hidden, extract_hc_slice(hc_t1, 0, slice_len - 1));
-                run_mtp_step(hc_for_mtp,
-                             tokens.data() + cached_len,
-                             slice_len,
-                             cached_len - 1,
-                             tier1_end - 1);
-                mtp_state_len = tier1_end - 1;
-            }
-            last_hc_hidden = std::move(t1_last_hc);
-        }
 
         if (!use_paged_attention_) {
             PrefixEntry t1_entry;
@@ -1549,7 +1587,6 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
             }
         }
 
-        tail_begin = tier1_end;
         prefill_range(tier1_end, prompt_len);
     } else {
         prefill_range(cached_len, prompt_len);
@@ -1561,11 +1598,6 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     bool has_draft = false;
     std::vector<float> draft_probs;
 
-    auto elapsed_ms = [](const std::chrono::steady_clock::time_point& a,
-                         const std::chrono::steady_clock::time_point& b) -> double {
-        return std::chrono::duration<double, std::milli>(b - a).count();
-    };
-    double mtp_prefill_ms = 0.0;
     double mtp_snap_ms = 0.0;
     double mtp_llm2_ms = 0.0;
     double mtp_draft_ms = 0.0;
@@ -1575,54 +1607,20 @@ GenerationResult Qwen4Engine::generate(const GenerationRequest& req,
     size_t mtp_draft_calls = 0;
     size_t mtp_llm_rec_calls = 0;
 
-    if (req_use_mtp) {
-        ov::Tensor hc_tail = llm_req_.get_tensor(llm_hc_hidden_name_);
-        size_t tail_len = 0;
-        size_t hc_dim = 0;
-        get_seq_dim(hc_tail.get_shape(), tail_len, hc_dim, "hc_hidden_states");
-        ov::Tensor prev_last_hc = last_hc_hidden;
-        if (config_.enable_prefix_cache) {
-            last_hc_hidden = extract_hc_slice(hc_tail, tail_len - 1, 1);
-        }
-
-        if ((req.ignore_eos || stop_token_ids_.count(next_tok) == 0) && req.max_tokens > 1) {
-            std::vector<int64_t> shifted;
-            ov::Tensor hc_in;
-            size_t mtp_start_pos = 0;
-
-            if (mtp_state_len == 0 && tail_begin == 0) {
-                shifted.reserve(prompt_len);
-                for (size_t i = 1; i < prompt_len; ++i) {
-                    shifted.push_back(tokens[i]);
-                }
-                shifted.push_back(next_tok);
-                hc_in = hc_tail;
-                mtp_start_pos = 0;
-            } else if (tail_begin > 0 && mtp_state_len == tail_begin - 1 && prev_last_hc) {
-                shifted.reserve(tail_len + 1);
-                for (size_t i = tail_begin; i < prompt_len; ++i) {
-                    shifted.push_back(tokens[i]);
-                }
-                shifted.push_back(next_tok);
-                hc_in = concat_hc_tensors(prev_last_hc, hc_tail);
-                mtp_start_pos = tail_begin - 1;
-            }
-
-            if (!shifted.empty()) {
-                const auto tm0 = std::chrono::steady_clock::now();
-                run_mtp_step(hc_in, shifted.data(), shifted.size(), mtp_start_pos, prompt_len);
-                mtp_state_len = prompt_len;
-                draft_tok = sample_logits_tensor(
-                    mtp_req_.get_tensor(mtp_out_logits_name_),
-                    0,
-                    req.temperature,
-                    req.top_p,
-                    (req.temperature > 1e-5f) ? &draft_probs : nullptr);
-                const auto tm1 = std::chrono::steady_clock::now();
-                mtp_prefill_ms += elapsed_ms(tm0, tm1);
-                has_draft = true;
-            }
-        }
+    if (req_use_mtp && (req.ignore_eos || stop_token_ids_.count(next_tok) == 0) &&
+        req.max_tokens > 1 && mtp_state_len == prompt_len - 1 && last_hc_hidden) {
+        const auto tm0 = std::chrono::steady_clock::now();
+        run_mtp_step(last_hc_hidden, &next_tok, 1, prompt_len - 1, prompt_len);
+        mtp_state_len = prompt_len;
+        draft_tok = sample_logits_tensor(
+            mtp_req_.get_tensor(mtp_out_logits_name_),
+            0,
+            req.temperature,
+            req.top_p,
+            (req.temperature > 1e-5f) ? &draft_probs : nullptr);
+        const auto tm1 = std::chrono::steady_clock::now();
+        mtp_prefill_ms += elapsed_ms(tm0, tm1);
+        has_draft = true;
     }
 
     const bool has_tools = req.tools.is_array() && !req.tools.empty();
